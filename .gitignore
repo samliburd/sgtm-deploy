@@ -1,3 +1,5 @@
+.agents/
+AGENTS.md
 .env
 .mcp.json
 docker-compose.yml

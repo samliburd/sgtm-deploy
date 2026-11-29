@@ -415,7 +415,7 @@ say "and optionally supply a Cloudflare API token to automate unproxied -> proxi
 local INSTALL_AGENT_TOOLS="false" CF_AUTO_DNS="false"
 if confirm "Install Cloudflare skills (npx skills add cloudflare/skills) and register Cloudflare + GTM MCPs?"; then
   local detected_tool="" tool
-  for tool in agy claude gemini codex opencode; do
+  for tool in agy claude codex opencode; do
     if command -v "$tool" >/dev/null 2>&1; then
       detected_tool="$tool"
       break
@@ -423,15 +423,14 @@ if confirm "Install Cloudflare skills (npx skills add cloudflare/skills) and reg
   done
 
   if [[ -z "$detected_tool" ]]; then
-    warn "No agentic coding CLI (agy, claude, gemini, codex, opencode) found in PATH."
+    warn "No agentic coding CLI (agy, claude, codex, opencode) found in PATH."
     say "Choose how to proceed:"
     step "1) Install Claude Code now (npm install -g @anthropic-ai/claude-code)"
-    step "2) Install Gemini CLI now (npm install -g @google/gemini-cli)"
-    step "3) Exit now so you can install Antigravity (agy) or another tool, then re-run ./bootstrap.sh to resume here"
-    step "4) Continue anyway (write ~/.gemini/config/mcp_config.json and .agents/skills/ only)"
+    step "2) Exit now so you can install Antigravity CLI (agy) or another tool, then re-run ./bootstrap.sh to resume here"
+    step "3) Continue anyway (write ~/.gemini/config/mcp_config.json and .agents/skills/ only)"
     local agent_choice=""
-    ask agent_choice "Select option [1-4] (default: 3):"
-    agent_choice="${agent_choice:-3}"
+    ask agent_choice "Select option [1-3] (default: 2):"
+    agent_choice="${agent_choice:-2}"
     case "$agent_choice" in
     1)
       ensure_node24
@@ -439,12 +438,7 @@ if confirm "Install Cloudflare skills (npx skills add cloudflare/skills) and reg
       detected_tool="claude"
       ;;
     2)
-      ensure_node24
-      $SUDO npm install -g @google/gemini-cli
-      detected_tool="gemini"
-      ;;
-    3)
-      say "Exiting cleanly. Install your agentic coding tool, then run './bootstrap.sh' to resume at Stage 2."
+      say "Exiting cleanly. Install Antigravity CLI (agy) or your agentic tool, then run './bootstrap.sh' to resume at Stage 2."
       exit 0
       ;;
     *)
