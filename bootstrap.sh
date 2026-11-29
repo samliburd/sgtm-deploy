@@ -1097,6 +1097,10 @@ write_instruction_guides() {
       eval "web_id=\"\$SGTM_${i}_WEB_ID\""
       eval "tag_path=\"\$SGTM_${i}_TAG_PATH\""
       local display_id="${web_id:-GTM-XXXXXXX}"
+      local script_tag_path="$tag_path"
+      if [[ "$script_tag_path" != "/gtm.js" && "$script_tag_path" != */ ]]; then
+        script_tag_path="${script_tag_path}/"
+      fi
       cat <<EOF
 ## ${slug} (\`https://${domain}\`)
 
@@ -1105,7 +1109,7 @@ write_instruction_guides() {
 <script>(function(w,d,s,l,i){w[l]=w[l]||[];w[l].push({'gtm.start':
 new Date().getTime(),event:'gtm.js'});var f=d.getElementsByTagName(s)[0],
 j=d.createElement(s),dl=l!='dataLayer'?'&l='+l:'';j.async=true;j.src=
-'https://${domain}${tag_path}?id='+i+dl;f.parentNode.insertBefore(j,f);
+'https://${domain}${script_tag_path}?id='+i+dl;f.parentNode.insertBefore(j,f);
 })(window,document,'script','dataLayer','${display_id}');</script>
 \`\`\`
 
