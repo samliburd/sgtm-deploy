@@ -519,58 +519,77 @@ note "In GTM Server Container -> Admin -> Container Settings -> Manually provisi
 
 local idx=0 raw_slug slug domain preview_domain config cf_proxied web_id tag_path
 while true; do
+  idx=0
+  while true; do
+    printf '\n'
+    step "Server #$((idx + 1))"
+    ask "SGTM_${idx}_SLUG" "Short server name/slug (no dots, e.g. dulltakes):"
+    eval "raw_slug=\"\$SGTM_${idx}_SLUG\""
+    if [[ "$raw_slug" == *.* ]]; then
+      warn "'${raw_slug}' looks like a domain name — enter a short label (e.g. site1) without dots."
+      continue
+    fi
+    slug="$(printf '%s' "$raw_slug" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9-')"
+    if [[ -z "$slug" ]]; then
+      warn "Server slug cannot be empty."
+      continue
+    fi
+    write_env "SGTM_${idx}_SLUG" "$slug"
+
+    ask "SGTM_${idx}_DOMAIN" "Tagging server domain for '${slug}' (e.g. go.example.com):"
+    eval "domain=\"\$SGTM_${idx}_DOMAIN\""
+    if [[ -z "$domain" ]]; then
+      warn "Tagging server domain is required."
+      continue
+    fi
+    write_env "SGTM_${idx}_DOMAIN" "$domain"
+
+    ask "SGTM_${idx}_PREVIEW_DOMAIN" "Optional preview domain for '${slug}' (e.g. preview.example.com, blank to skip):"
+    eval "preview_domain=\"\$SGTM_${idx}_PREVIEW_DOMAIN\""
+    write_env "SGTM_${idx}_PREVIEW_DOMAIN" "$preview_domain"
+
+    ask_secret "SGTM_${idx}_CONFIG" "Paste Base64 CONTAINER_CONFIG for '${slug}':"
+    eval "config=\"\$SGTM_${idx}_CONFIG\""
+    if [[ -z "$config" ]]; then
+      warn "CONTAINER_CONFIG cannot be empty."
+      continue
+    fi
+    write_env "SGTM_${idx}_CONFIG" "$config"
+
+    if confirm "Will ${domain} be proxied through Cloudflare (orange cloud)?"; then
+      cf_proxied="true"
+    else
+      cf_proxied="false"
+    fi
+    write_env "SGTM_${idx}_CF_PROXIED" "$cf_proxied"
+
+    ask "SGTM_${idx}_WEB_ID" "Optional Web GTM container ID for '${slug}' (e.g. GTM-XXXXXXX, blank to skip):"
+    eval "web_id=\"\$SGTM_${idx}_WEB_ID\""
+    write_env "SGTM_${idx}_WEB_ID" "$web_id"
+
+    tag_path="/gtm.js"
+    if [[ -n "$web_id" ]]; then
+      ask "SGTM_${idx}_TAG_PATH" "Tag serving path for '${slug}' (default: /gtm.js):"
+      eval "tag_path=\"\$SGTM_${idx}_TAG_PATH\""
+      tag_path="${tag_path:-/gtm.js}"
+    fi
+    write_env "SGTM_${idx}_TAG_PATH" "$tag_path"
+
+    idx=$((idx + 1))
+    confirm "Add another sGTM server?" || break
+  done
+
   printf '\n'
-  step "Server #$((idx + 1))"
-  ask "SGTM_${idx}_SLUG" "Short server slug (lowercase letters/digits/hyphens, e.g. site1):"
-  eval "raw_slug=\"\$SGTM_${idx}_SLUG\""
-  slug="$(printf '%s' "$raw_slug" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9-')"
-  if [[ -z "$slug" ]]; then
-    warn "Server slug cannot be empty."
-    continue
-  fi
-  write_env "SGTM_${idx}_SLUG" "$slug"
-
-  ask "SGTM_${idx}_DOMAIN" "Tagging server domain for '${slug}' (e.g. go.example.com):"
-  eval "domain=\"\$SGTM_${idx}_DOMAIN\""
-  if [[ -z "$domain" ]]; then
-    warn "Tagging server domain is required."
-    continue
-  fi
-  write_env "SGTM_${idx}_DOMAIN" "$domain"
-
-  ask "SGTM_${idx}_PREVIEW_DOMAIN" "Optional preview domain for '${slug}' (e.g. preview.example.com, blank to skip):"
-  eval "preview_domain=\"\$SGTM_${idx}_PREVIEW_DOMAIN\""
-  write_env "SGTM_${idx}_PREVIEW_DOMAIN" "$preview_domain"
-
-  ask_secret "SGTM_${idx}_CONFIG" "Paste Base64 CONTAINER_CONFIG for '${slug}':"
-  eval "config=\"\$SGTM_${idx}_CONFIG\""
-  if [[ -z "$config" ]]; then
-    warn "CONTAINER_CONFIG cannot be empty."
-    continue
-  fi
-  write_env "SGTM_${idx}_CONFIG" "$config"
-
-  if confirm "Will ${domain} be proxied through Cloudflare (orange cloud)?"; then
-    cf_proxied="true"
-  else
-    cf_proxied="false"
-  fi
-  write_env "SGTM_${idx}_CF_PROXIED" "$cf_proxied"
-
-  ask "SGTM_${idx}_WEB_ID" "Optional Web GTM container ID for '${slug}' (e.g. GTM-XXXXXXX, blank to skip):"
-  eval "web_id=\"\$SGTM_${idx}_WEB_ID\""
-  write_env "SGTM_${idx}_WEB_ID" "$web_id"
-
-  tag_path="/gtm.js"
-  if [[ -n "$web_id" ]]; then
-    ask "SGTM_${idx}_TAG_PATH" "Tag serving path for '${slug}' (default: /gtm.js):"
-    eval "tag_path=\"\$SGTM_${idx}_TAG_PATH\""
-    tag_path="${tag_path:-/gtm.js}"
-  fi
-  write_env "SGTM_${idx}_TAG_PATH" "$tag_path"
-
-  idx=$((idx + 1))
-  confirm "Add another sGTM server?" || break
+  say "Configured sGTM servers summary:"
+  local k
+  for (( k = 0; k < idx; k++ )); do
+    eval "slug=\"\$SGTM_${k}_SLUG\""
+    eval "domain=\"\$SGTM_${k}_DOMAIN\""
+    eval "preview_domain=\"\$SGTM_${k}_PREVIEW_DOMAIN\""
+    eval "cf_proxied=\"\$SGTM_${k}_CF_PROXIED\""
+    step "#$((k + 1)): container=sgtm-${slug} | tagging=${domain} | preview=${preview_domain:-none} | cf_proxied=${cf_proxied}"
+  done
+  confirm "Confirm these server settings? (No = re-edit)" && break
 done
 write_env SGTM_COUNT "$idx"
 mark_stage_done 3
