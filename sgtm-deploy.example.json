@@ -1,0 +1,31 @@
+{
+  "certbotEmail": "you@example.com",
+  "vpsIp": "",
+  "appUser": "",
+  "basePort": 8080,
+  "localOnly": false,
+  "createSwap": true,
+  "cloudflareApiToken": "",
+  "logsViewer": {
+    "enabled": true,
+    "domain": "logs.example.com",
+    "port": 8090,
+    "retentionHours": 0,
+    "authMode": "cloudflare-access",
+    "basicAuth": {
+      "username": "admin",
+      "password": ""
+    }
+  },
+  "servers": [
+    {
+      "slug": "site1",
+      "domain": "go.example.com",
+      "previewDomain": "preview.example.com",
+      "containerConfig": "PASTE_BASE64_CONTAINER_CONFIG_HERE",
+      "cloudflareProxied": true,
+      "webGtmId": "GTM-XXXXXXX",
+      "tagServingPath": "/gtm.js"
+    }
+  ]
+}

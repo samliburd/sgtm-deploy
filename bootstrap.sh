@@ -210,6 +210,85 @@ else
   SUDO="sudo"
 fi
 
+local FRESH_RUN="false" CLI_BASE_PORT="" CLI_LOCAL_ONLY=""
+local APPLY_MODE="false" SSL_ONLY_MODE="false" NO_SSL_TIMER="false" QUIET_MODE="false"
+local CONFIG_FILE="${SCRIPT_DIR}/sgtm-deploy.json"
+
+show_usage() {
+  cat <<USAGE
+Usage: $0 [options]
+Modes:
+  (default)                Interactive 9-stage setup wizard
+  --apply, -a              Unattended Stape-style setup from sgtm-deploy.json
+  --config, -c <FILE>      Unattended setup using a specific JSON config file
+  --ssl                    Issue Certbot TLS & upgrade Nginx for propagated domains
+
+Options:
+  -f, --fresh, --restart   Ignore saved progress and start interactive wizard at Stage 1
+  --base-port <PORT>       Starting host port for containers (default: 8080)
+  --local-only             Keep COMPOSE_FILE & sgtm CLI local (skip /opt/sgtm & ~/.local/bin/sgtm)
+  --no-ssl-timer           Do not install background systemd SSL timer in --apply mode
+  --quiet                  Reduce output (used by systemd SSL timer)
+  -h, --help               Show this help message
+USAGE
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+  -a | --apply)
+    APPLY_MODE="true"
+    shift
+    ;;
+  -c | --config)
+    if [[ $# -lt 2 ]]; then
+      warn "Option '$1' requires a file path."
+      exit 1
+    fi
+    CONFIG_FILE="$2"
+    APPLY_MODE="true"
+    shift 2
+    ;;
+  --ssl)
+    SSL_ONLY_MODE="true"
+    shift
+    ;;
+  --no-ssl-timer)
+    NO_SSL_TIMER="true"
+    shift
+    ;;
+  --quiet)
+    QUIET_MODE="true"
+    shift
+    ;;
+  -f | --fresh | --restart)
+    FRESH_RUN="true"
+    shift
+    ;;
+  --base-port)
+    if [[ $# -lt 2 || ! "$2" =~ ^[0-9]+$ ]]; then
+      warn "Option '--base-port' requires an integer port (e.g. 8300)."
+      exit 1
+    fi
+    CLI_BASE_PORT="$2"
+    shift 2
+    ;;
+  --local-only)
+    CLI_LOCAL_ONLY="true"
+    shift
+    ;;
+  -h | --help)
+    show_usage
+    exit 0
+    ;;
+  *)
+    warn "Unknown option: $1"
+    show_usage >&2
+    exit 1
+    ;;
+  esac
+done
+
+# ── Shared Helpers ────────────────────────────────────────────────────────
 ensure_node24() {
   local node_major=0
   if command -v node >/dev/null 2>&1; then
@@ -218,8 +297,44 @@ ensure_node24() {
   if (( node_major < 24 )); then
     say "Installing Node.js 24 LTS..."
     curl -fsSL https://deb.nodesource.com/setup_24.x | $SUDO -E bash -
-    $SUDO apt-get install -y nodejs
+    $SUDO apt-get -o DPkg::Lock::Timeout=120 install -y nodejs
   fi
+}
+
+install_host_packages() {
+  if ! command -v apt-get >/dev/null 2>&1; then
+    warn "apt-get not found. This bootstrap requires Debian or Ubuntu."
+    exit 1
+  fi
+  $SUDO apt-get -o DPkg::Lock::Timeout=120 update
+  $SUDO apt-get -o DPkg::Lock::Timeout=120 install -y \
+    ca-certificates curl gnupg lsb-release nginx certbot python3-certbot-nginx openssl ufw apache2-utils python3
+
+  if ! command -v docker >/dev/null 2>&1; then
+    $SUDO apt-get -o DPkg::Lock::Timeout=120 install -y docker.io || curl -fsSL https://get.docker.com | $SUDO sh
+  fi
+
+  if ! docker compose version >/dev/null 2>&1 && ! $SUDO docker compose version >/dev/null 2>&1; then
+    $SUDO apt-get -o DPkg::Lock::Timeout=120 install -y docker-compose-plugin || \
+      $SUDO apt-get -o DPkg::Lock::Timeout=120 install -y docker-compose-v2 || \
+      curl -fsSL https://get.docker.com | $SUDO sh
+  fi
+
+  $SUDO systemctl enable --now docker
+  $SUDO usermod -aG docker "$APP_USER" 2>/dev/null || true
+}
+
+ensure_swapfile() {
+  [[ -z "$(swapon --show 2>/dev/null || true)" ]] || return 0
+  $SUDO fallocate -l 2G /swapfile || $SUDO dd if=/dev/zero of=/swapfile bs=1M count=2048 status=progress
+  $SUDO chmod 600 /swapfile
+  $SUDO mkswap /swapfile
+  $SUDO swapon /swapfile
+  if ! grep -q '^/swapfile ' /etc/fstab; then
+    echo '/swapfile none swap sw 0 0' | $SUDO tee -a /etc/fstab >/dev/null
+  fi
+  echo 'vm.swappiness=10' | $SUDO tee /etc/sysctl.d/99-swappiness.conf >/dev/null
+  $SUDO sysctl -p /etc/sysctl.d/99-swappiness.conf >/dev/null || true
 }
 
 cf_api() {
@@ -250,20 +365,17 @@ cf_zone_id_for_domain() {
 }
 
 cf_upsert_a_record() {
-  local domain="$1" ip="$2" proxied="$3"
-  local zone_id
+  local domain="$1" ip="$2" proxied="$3" zone_id existing_id payload
   zone_id="$(cf_zone_id_for_domain "$domain" || true)"
   if [[ -z "$zone_id" ]]; then
     warn "Could not find Cloudflare zone for ${domain}."
     return 1
   fi
-  local existing_id
   existing_id="$(cf_api GET "/zones/${zone_id}/dns_records?type=A&name=${domain}" | node -e '
     const fs = require("fs");
     const data = JSON.parse(fs.readFileSync(0, "utf8"));
     if (data.result && data.result[0]) process.stdout.write(data.result[0].id);
   ' || true)"
-  local payload
   payload=$(printf '{"type":"A","name":"%s","content":"%s","ttl":1,"proxied":%s}' "$domain" "$ip" "$proxied")
   if [[ -n "$existing_id" ]]; then
     cf_api PUT "/zones/${zone_id}/dns_records/${existing_id}" "$payload" >/dev/null
@@ -286,40 +398,969 @@ cf_enable_origin_pulls() {
   cf_api PUT "/zones/${zone_id}/origin_tls_client_auth/settings" '{"enabled":true}' >/dev/null
 }
 
-local FRESH_RUN="false" CLI_BASE_PORT="" CLI_LOCAL_ONLY=""
-while [[ $# -gt 0 ]]; do
-  case "$1" in
-  -f | --fresh | --restart)
-    FRESH_RUN="true"
-    shift
-    ;;
-  --base-port)
-    if [[ $# -lt 2 || ! "$2" =~ ^[0-9]+$ ]]; then
-      warn "Option '--base-port' requires an integer port (e.g. 8300)."
-      exit 1
+domain_resolves_to_vps() {
+  local d="$1"
+  getent ahostsv4 "$d" 2>/dev/null | awk '{print $1}' | grep -qx "$VPS_IP"
+}
+
+setup_logs_viewer_files() {
+  if [[ "${LOGS_AUTH_MODE:-1}" == "2" ]]; then
+    if [[ -n "${LOGS_BASIC_PASS:-}" ]]; then
+      $SUDO htpasswd -bc /etc/nginx/.htpasswd-sgtm-logs "${LOGS_BASIC_USER:-admin}" "$LOGS_BASIC_PASS"
+      $SUDO chown root:www-data /etc/nginx/.htpasswd-sgtm-logs
+      $SUDO chmod 640 /etc/nginx/.htpasswd-sgtm-logs
     fi
-    CLI_BASE_PORT="$2"
-    shift 2
+  else
+    $SUDO mkdir -p /etc/ssl
+    $SUDO curl -fsSL https://developers.cloudflare.com/ssl/static/authenticated_origin_pull_ca.pem \
+      -o /etc/ssl/cloudflare-origin-pull.pem
+    $SUDO chmod 644 /etc/ssl/cloudflare-origin-pull.pem
+  fi
+
+  ensure_node24
+
+  local servers_json="${SCRIPT_DIR}/logs-viewer/servers.json"
+  local i slug domain
+  {
+    printf '[\n'
+    for (( i = 0; i < SGTM_COUNT; i++ )); do
+      eval "slug=\"\$SGTM_${i}_SLUG\""
+      eval "domain=\"\$SGTM_${i}_DOMAIN\""
+      local target_port=$((BASE_PORT + 2 * i))
+      local tap_port=$((8100 + i))
+      local mitm_port=$((8200 + i))
+      local comma=","
+      (( i == SGTM_COUNT - 1 )) && comma=""
+      printf '  { "name": "sgtm-%s", "publicHost": "%s", "targetPort": %d, "tapPort": %d, "mitmPort": %d }%s\n' \
+        "$slug" "$domain" "$target_port" "$tap_port" "$mitm_port" "$comma"
+    done
+    printf ']\n'
+  } > "$servers_json"
+
+  (cd "${SCRIPT_DIR}/logs-viewer" && npm ci && npm run build && node src/server.ts --init-ca)
+}
+
+write_http_vhost() {
+  local vhost_domain="$1" upstream_port="$2"
+  cat > "${SCRIPT_DIR}/nginx/sites-available/${vhost_domain}" <<EOF
+server {
+  listen 80;
+  server_name ${vhost_domain};
+
+  location / {
+    proxy_pass http://127.0.0.1:${upstream_port};
+    proxy_http_version 1.1;
+    proxy_set_header Host \$host;
+    proxy_set_header X-Real-IP \$remote_addr;
+    proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto \$scheme;
+    proxy_set_header Connection "";
+    proxy_buffering off;
+    proxy_request_buffering off;
+  }
+}
+EOF
+}
+
+write_https_vhost() {
+  local vhost_domain="$1" upstream_port="$2" use_cf="$3" extra_tls="$4" extra_loc="$5"
+  local cert_dir="/etc/letsencrypt/live/${vhost_domain}"
+  if ! $SUDO test -f "${cert_dir}/fullchain.pem"; then
+    return 1
+  fi
+  local real_ip="\$remote_addr" fwd_for="\$proxy_add_x_forwarded_for"
+  if [[ "$use_cf" == "true" ]]; then
+    real_ip="\$http_cf_connecting_ip"
+    fwd_for="\$http_cf_connecting_ip"
+  fi
+  cat > "${SCRIPT_DIR}/nginx/sites-available/${vhost_domain}" <<EOF
+server {
+  server_name ${vhost_domain};
+  listen 443 ssl;
+  http2 on;
+
+  ssl_certificate ${cert_dir}/fullchain.pem;
+  ssl_certificate_key ${cert_dir}/privkey.pem;
+  include /etc/letsencrypt/options-ssl-nginx.conf;
+  ssl_dhparam /etc/letsencrypt/ssl-dhparams.pem;
+${extra_tls}
+  location / {
+    proxy_pass http://127.0.0.1:${upstream_port};
+    proxy_http_version 1.1;
+    proxy_set_header Host \$host;
+    proxy_set_header X-Real-IP ${real_ip};
+    proxy_set_header X-Forwarded-For ${fwd_for};
+    proxy_set_header X-Forwarded-Proto \$scheme;
+    proxy_set_header Connection "";
+    proxy_buffering off;
+    proxy_request_buffering off;
+${extra_loc}  }
+}
+
+server {
+  listen 80;
+  server_name ${vhost_domain};
+  return 301 https://\$host\$request_uri;
+}
+EOF
+}
+
+generate_compose_clis_and_http_nginx() {
+  local compose_file="${SCRIPT_DIR}/docker-compose.yml"
+  local i slug domain preview_domain config
+  {
+    printf 'services:\n'
+    for (( i = 0; i < SGTM_COUNT; i++ )); do
+      eval "slug=\"\$SGTM_${i}_SLUG\""
+      eval "preview_domain=\"\$SGTM_${i}_PREVIEW_DOMAIN\""
+      eval "config=\"\$SGTM_${i}_CONFIG\""
+      local target_port=$((BASE_PORT + 2 * i))
+      local preview_port=$((BASE_PORT + 1 + 2 * i))
+      local mitm_port=$((8200 + i))
+
+      if [[ -n "$preview_domain" ]]; then
+        cat <<EOF
+  sgtm-${slug}-preview:
+    image: gcr.io/cloud-tagging-10302018/gtm-cloud-image:stable
+    container_name: sgtm-${slug}-preview
+    restart: always
+    environment:
+      CONTAINER_CONFIG: "${config}"
+      RUN_AS_PREVIEW_SERVER: "true"
+      PORT: 8080
+    ports:
+      - "127.0.0.1:${preview_port}:8080"
+    healthcheck:
+      test: ["CMD", "/nodejs/bin/node", "-e", "fetch('http://localhost:8080/healthy').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 15s
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "20m"
+        max-file: "5"
+
+EOF
+      fi
+
+      cat <<EOF
+  sgtm-${slug}:
+    image: gcr.io/cloud-tagging-10302018/gtm-cloud-image:stable
+    container_name: sgtm-${slug}
+    restart: always
+EOF
+      if [[ -n "$preview_domain" ]]; then
+        printf '    depends_on:\n      - sgtm-%s-preview\n' "$slug"
+      fi
+      cat <<EOF
+    environment:
+      CONTAINER_CONFIG: "${config}"
+      PORT: 8080
+EOF
+      if [[ -n "$preview_domain" ]]; then
+        printf '      PREVIEW_SERVER_URL: "https://%s"\n' "$preview_domain"
+      fi
+      if [[ "${ENABLE_LOGS_UI:-false}" == "true" ]]; then
+        cat <<EOF
+      HTTP_PROXY: "http://172.18.0.1:${mitm_port}"
+      HTTPS_PROXY: "http://172.18.0.1:${mitm_port}"
+      NO_PROXY: "localhost,127.0.0.1,metadata.google.internal,169.254.169.254"
+      NODE_EXTRA_CA_CERTS: "/etc/ssl/sgtm-logs-ca.crt"
+    volumes:
+      - "${SCRIPT_DIR}/logs-viewer/certs/ca.crt:/etc/ssl/sgtm-logs-ca.crt:ro"
+EOF
+      fi
+      cat <<EOF
+    ports:
+      - "127.0.0.1:${target_port}:8080"
+    healthcheck:
+      test: ["CMD", "/nodejs/bin/node", "-e", "fetch('http://localhost:8080/healthy').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 15s
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "20m"
+        max-file: "5"
+
+EOF
+    done
+  } > "$compose_file"
+
+  local sgtm_compose_path="/opt/sgtm/docker-compose.yml"
+  if [[ "$LOCAL_ONLY" == "true" ]]; then
+    sgtm_compose_path="$compose_file"
+    note "--local-only: skipping /opt/sgtm/docker-compose.yml symlink."
+  else
+    $SUDO mkdir -p /opt/sgtm
+    $SUDO ln -sfn "$compose_file" /opt/sgtm/docker-compose.yml
+  fi
+
+  local all_services=""
+  for (( i = 0; i < SGTM_COUNT; i++ )); do
+    eval "slug=\"\$SGTM_${i}_SLUG\""
+    eval "preview_domain=\"\$SGTM_${i}_PREVIEW_DOMAIN\""
+    [[ -n "$preview_domain" ]] && all_services+="sgtm-${slug}-preview "
+    all_services+="sgtm-${slug} "
+  done
+
+  cat > "${SCRIPT_DIR}/sgtm" <<EOF
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+readonly SCRIPT_NAME="\$(basename "\${BASH_SOURCE[0]}")"
+readonly SCRIPT_VERSION="2.0.0"
+readonly COMPOSE_FILE="${sgtm_compose_path}"
+
+log_info()    { printf "[INFO] %s\n" "\$*"; }
+log_success() { printf "[OK] %s\n" "\$*"; }
+log_warn()    { printf "[WARN] %s\n" "\$*" >&2; }
+log_error()   { printf "[ERROR] %s\n" "\$*" >&2; }
+
+run_docker() {
+  if ! command -v docker >/dev/null 2>&1; then
+    log_error "Docker is not installed or not found in PATH."
+    exit 1
+  fi
+  if docker info >/dev/null 2>&1; then
+    docker "\$@"
+  else
+    sudo docker "\$@"
+  fi
+}
+
+run_compose() {
+  if [[ ! -f "\$COMPOSE_FILE" ]]; then
+    log_error "Compose file not found: \${COMPOSE_FILE}"
+    exit 1
+  fi
+  run_docker compose -f "\$COMPOSE_FILE" "\$@"
+}
+
+resolve_services() {
+  local -r target="\$1"
+  case "\$target" in
+  all)
+    SERVICES=(${all_services})
     ;;
-  --local-only)
-    CLI_LOCAL_ONLY="true"
-    shift
+EOF
+
+  for (( i = 0; i < SGTM_COUNT; i++ )); do
+    eval "slug=\"\$SGTM_${i}_SLUG\""
+    eval "preview_domain=\"\$SGTM_${i}_PREVIEW_DOMAIN\""
+    if [[ -n "$preview_domain" ]]; then
+      cat >> "${SCRIPT_DIR}/sgtm" <<EOF
+  ${slug})
+    SERVICES=(sgtm-${slug}-preview sgtm-${slug})
     ;;
-  -h | --help)
-    printf 'Usage: %s [--fresh|--restart] [--base-port <PORT>] [--local-only] [-h|--help]\n' "$0"
-    printf '  -f, --fresh, --restart   Ignore saved progress and start at Stage 1\n'
-    printf '  --base-port <PORT>       Starting host port for containers (default: 8080)\n'
-    printf '  --local-only             Keep COMPOSE_FILE & sgtm CLI local (do not overwrite /opt/sgtm or ~/.local/bin/sgtm)\n'
-    exit 0
+  ${slug}-prod | sgtm-${slug})
+    SERVICES=(sgtm-${slug})
     ;;
+  ${slug}-preview | sgtm-${slug}-preview)
+    SERVICES=(sgtm-${slug}-preview)
+    ;;
+EOF
+    else
+      cat >> "${SCRIPT_DIR}/sgtm" <<EOF
+  ${slug} | ${slug}-prod | sgtm-${slug})
+    SERVICES=(sgtm-${slug})
+    ;;
+EOF
+    fi
+  done
+
+  cat >> "${SCRIPT_DIR}/sgtm" <<'EOF'
   *)
-    warn "Unknown option: $1"
-    printf 'Usage: %s [--fresh|--restart] [--base-port <PORT>] [--local-only] [-h|--help]\n' "$0" >&2
+    log_error "Unknown target '${target}'."
+    show_help >&2
     exit 1
     ;;
   esac
-done
+}
 
+show_status() {
+  run_compose ps -a --format "table {{.Name}}\t{{.Status}}\t{{.Ports}}"
+}
+
+test_endpoints() {
+  printf "\n=== Testing sGTM Health & Endpoint Status ===\n"
+EOF
+
+  for (( i = 0; i < SGTM_COUNT; i++ )); do
+    eval "slug=\"\$SGTM_${i}_SLUG\""
+    eval "domain=\"\$SGTM_${i}_DOMAIN\""
+    eval "preview_domain=\"\$SGTM_${i}_PREVIEW_DOMAIN\""
+    local target_port=$((BASE_PORT + 2 * i))
+    local preview_port=$((BASE_PORT + 1 + 2 * i))
+    cat >> "${SCRIPT_DIR}/sgtm" <<EOF
+  printf "${slug} Local (http://127.0.0.1:${target_port}/healthy): "
+  if [[ "\$(curl -s -m 3 "http://127.0.0.1:${target_port}/healthy" || true)" == "ok" ]]; then
+    printf "200 OK\n"
+  else
+    printf "FAILED\n"
+  fi
+  printf "${slug} Public (https://${domain}/healthy): "
+  printf "HTTP %s\n" "\$(curl -s -o /dev/null -w "%{http_code}" -m 5 "https://${domain}/healthy" || echo "000")"
+EOF
+    if [[ -n "$preview_domain" ]]; then
+      cat >> "${SCRIPT_DIR}/sgtm" <<EOF
+  printf "${slug} Preview Local (http://127.0.0.1:${preview_port}/gtm/debug): "
+  printf "HTTP %s\n" "\$(curl -s -o /dev/null -w "%{http_code}" -m 3 "http://127.0.0.1:${preview_port}/gtm/debug" || echo "000")"
+  printf "${slug} Preview Public (https://${preview_domain}/gtm/debug): "
+  printf "HTTP %s\n" "\$(curl -s -o /dev/null -w "%{http_code}" -m 5 "https://${preview_domain}/gtm/debug" || echo "000")"
+EOF
+    fi
+  done
+
+  cat >> "${SCRIPT_DIR}/sgtm" <<'EOF'
+}
+
+show_help() {
+  cat <<USAGE
+Usage: ${SCRIPT_NAME} <command> [target] [options]
+Commands: start, stop, restart, update, rm, status, test, logs
+Options:  -n, --lines <N> | -h, --help | -v, --version
+USAGE
+}
+
+main() {
+  local cmd="${1:-status}" target="all" log_lines="50"
+  local -a SERVICES=()
+  case "$cmd" in
+  -h | --help | help) show_help; exit 0 ;;
+  -v | --version) printf "%s version %s\n" "$SCRIPT_NAME" "$SCRIPT_VERSION"; exit 0 ;;
+  esac
+  [[ $# -gt 0 ]] && shift
+  if [[ $# -gt 0 && "$1" != -* ]]; then target="$1"; shift; fi
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+    -n | --lines) log_lines="${2:?missing lines}"; shift 2 ;;
+    -h | --help) show_help; exit 0 ;;
+    *) log_error "Unknown option: $1"; exit 1 ;;
+    esac
+  done
+  case "$cmd" in
+  start)     resolve_services "$target"; run_compose up -d "${SERVICES[@]}" ;;
+  stop)      resolve_services "$target"; run_compose stop "${SERVICES[@]}" ;;
+  restart)   resolve_services "$target"; run_compose restart "${SERVICES[@]}" ;;
+  update)    resolve_services "$target"; run_compose pull "${SERVICES[@]}"; run_compose up -d "${SERVICES[@]}" ;;
+  rm|remove) resolve_services "$target"; run_compose rm -sf "${SERVICES[@]}" ;;
+  status|ps) show_status ;;
+  test)      test_endpoints ;;
+  logs)      resolve_services "$target"; run_compose logs --tail "$log_lines" -f "${SERVICES[@]}" ;;
+  *)         log_error "Unknown command '${cmd}'."; show_help >&2; exit 1 ;;
+  esac
+}
+
+main "$@"
+EOF
+
+  chmod +x "${SCRIPT_DIR}/sgtm"
+  if [[ "$LOCAL_ONLY" == "true" ]]; then
+    note "--local-only: skipping ~/.local/bin/sgtm symlink."
+  else
+    mkdir -p "${HOME}/.local/bin"
+    ln -sfn "${SCRIPT_DIR}/sgtm" "${HOME}/.local/bin/sgtm"
+  fi
+
+  cat > "${SCRIPT_DIR}/sync-nginx" <<'EOF'
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+readonly SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}")"
+readonly SCRIPT_NAME="$(basename "$SCRIPT_PATH")"
+readonly REPO_DIR="$(dirname "$SCRIPT_PATH")"
+readonly NGINX_SRC="${REPO_DIR}/nginx"
+readonly NGINX_DEST="/etc/nginx"
+
+DRY_RUN=false
+RELOAD=false
+INCLUDE_CORE=false
+
+log_info()    { printf "[INFO] %s\n" "$*"; }
+log_success() { printf "[OK] %s\n" "$*"; }
+log_warn()    { printf "[WARN] %s\n" "$*" >&2; }
+log_error()   { printf "[ERROR] %s\n" "$*" >&2; }
+
+sync_file() {
+  local -r src="$1" dest="$2"
+  if [[ -f "$dest" ]] && cmp -s "$src" "$dest"; then
+    log_info "Unchanged: ${dest}"
+    return 0
+  fi
+  [[ -f "$dest" ]] && diff -u "$dest" "$src" || true
+  if [[ "$DRY_RUN" == true ]]; then
+    log_warn "[dry-run] Would install ${src} -> ${dest}"
+  else
+    sudo install -m 0644 -o root -g root "$src" "$dest"
+    log_success "Installed ${dest}"
+  fi
+}
+
+main() {
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+    -n | --dry-run) DRY_RUN=true; shift ;;
+    -r | --reload)  RELOAD=true; shift ;;
+    -a | --all)     INCLUDE_CORE=true; shift ;;
+    -h | --help)    printf "Usage: %s [-n|--dry-run] [-r|--reload] [-a|--all]\n" "$SCRIPT_NAME"; exit 0 ;;
+    *) log_error "Unknown option: $1"; exit 1 ;;
+    esac
+  done
+
+  local file base
+  for file in "${NGINX_SRC}/sites-available"/*; do
+    [[ -f "$file" ]] || continue
+    base="$(basename "$file")"
+    sync_file "$file" "${NGINX_DEST}/sites-available/${base}"
+    if [[ "$DRY_RUN" == false ]]; then
+      sudo ln -sfn "${NGINX_DEST}/sites-available/${base}" "${NGINX_DEST}/sites-enabled/${base}"
+    fi
+  done
+
+  for file in "${NGINX_SRC}/conf.d"/*; do
+    [[ -f "$file" ]] || continue
+    base="$(basename "$file")"
+    sync_file "$file" "${NGINX_DEST}/conf.d/${base}"
+  done
+
+  if [[ "$INCLUDE_CORE" == true ]]; then
+    for base in nginx.conf proxy_params; do
+      [[ -f "${NGINX_SRC}/${base}" ]] && sync_file "${NGINX_SRC}/${base}" "${NGINX_DEST}/${base}"
+    done
+  fi
+
+  [[ "$DRY_RUN" == true ]] && exit 0
+  sudo nginx -t
+  [[ "$RELOAD" == true ]] && sudo systemctl reload nginx
+}
+
+main "$@"
+EOF
+  chmod +x "${SCRIPT_DIR}/sync-nginx"
+
+  mkdir -p "${SCRIPT_DIR}/nginx/sites-available"
+  for (( i = 0; i < SGTM_COUNT; i++ )); do
+    eval "domain=\"\$SGTM_${i}_DOMAIN\""
+    eval "preview_domain=\"\$SGTM_${i}_PREVIEW_DOMAIN\""
+    local target_port=$((BASE_PORT + 2 * i))
+    local preview_port=$((BASE_PORT + 1 + 2 * i))
+    local tap_port=$((8100 + i))
+    local upstream="$target_port"
+    [[ "${ENABLE_LOGS_UI:-false}" == "true" ]] && upstream="$tap_port"
+
+    if ! $SUDO test -f "/etc/letsencrypt/live/${domain}/fullchain.pem"; then
+      write_http_vhost "$domain" "$upstream"
+    fi
+    if [[ -n "$preview_domain" ]] && ! $SUDO test -f "/etc/letsencrypt/live/${preview_domain}/fullchain.pem"; then
+      write_http_vhost "$preview_domain" "$preview_port"
+    fi
+  done
+  if [[ "${ENABLE_LOGS_UI:-false}" == "true" ]] && ! $SUDO test -f "/etc/letsencrypt/live/${LOGS_DOMAIN}/fullchain.pem"; then
+    write_http_vhost "$LOGS_DOMAIN" "$LOGS_UI_PORT"
+  fi
+
+  if [[ -e /etc/nginx/sites-enabled/default ]]; then
+    $SUDO rm -f /etc/nginx/sites-enabled/default
+  fi
+
+  "${SCRIPT_DIR}/sync-nginx" --reload
+}
+
+run_ssl_pass() {
+  local check_dns="${1:-false}"
+  local pending_count=0 changed="false" i domain preview_domain cf_proxied
+  local -a ALL_DOMAINS=()
+
+  for (( i = 0; i < SGTM_COUNT; i++ )); do
+    eval "domain=\"\$SGTM_${i}_DOMAIN\""
+    eval "preview_domain=\"\$SGTM_${i}_PREVIEW_DOMAIN\""
+    ALL_DOMAINS+=("$domain")
+    [[ -n "$preview_domain" ]] && ALL_DOMAINS+=("$preview_domain")
+  done
+  [[ "${ENABLE_LOGS_UI:-false}" == "true" ]] && ALL_DOMAINS+=("$LOGS_DOMAIN")
+
+  for d in "${ALL_DOMAINS[@]}"; do
+    if $SUDO test -f "/etc/letsencrypt/live/${d}/fullchain.pem"; then
+      continue
+    fi
+    if [[ "$check_dns" == "true" ]] && ! domain_resolves_to_vps "$d"; then
+      pending_count=$((pending_count + 1))
+      [[ "$QUIET_MODE" == "true" ]] || warn "DNS for ${d} does not point directly to ${VPS_IP} yet; skipping Certbot for now."
+      continue
+    fi
+    if $SUDO certbot --nginx --non-interactive --agree-tos --email "$CERTBOT_EMAIL" -d "$d"; then
+      changed="true"
+    else
+      pending_count=$((pending_count + 1))
+      warn "Certbot failed for ${d} (check DNS/port 80 and re-run: ./bootstrap.sh --ssl)."
+      SKIPPED+=("Run: sudo certbot --nginx -d ${d}")
+    fi
+  done
+
+  local upgraded="false"
+  for (( i = 0; i < SGTM_COUNT; i++ )); do
+    eval "domain=\"\$SGTM_${i}_DOMAIN\""
+    eval "preview_domain=\"\$SGTM_${i}_PREVIEW_DOMAIN\""
+    eval "cf_proxied=\"\$SGTM_${i}_CF_PROXIED\""
+    local target_port=$((BASE_PORT + 2 * i))
+    local preview_port=$((BASE_PORT + 1 + 2 * i))
+    local tap_port=$((8100 + i))
+    local upstream="$target_port"
+    [[ "${ENABLE_LOGS_UI:-false}" == "true" ]] && upstream="$tap_port"
+
+    if write_https_vhost "$domain" "$upstream" "$cf_proxied" "" ""; then
+      upgraded="true"
+      if [[ "${CF_AUTO_DNS:-false}" == "true" && -n "${CF_API_TOKEN:-}" && "$cf_proxied" == "true" ]]; then
+        cf_upsert_a_record "$domain" "$VPS_IP" "true" && step "Proxied: ${domain}" || true
+        cf_set_ssl_strict "$domain" || true
+      fi
+    fi
+    if [[ -n "$preview_domain" ]] && write_https_vhost "$preview_domain" "$preview_port" "$cf_proxied" "" ""; then
+      upgraded="true"
+      if [[ "${CF_AUTO_DNS:-false}" == "true" && -n "${CF_API_TOKEN:-}" && "$cf_proxied" == "true" ]]; then
+        cf_upsert_a_record "$preview_domain" "$VPS_IP" "true" && step "Proxied: ${preview_domain}" || true
+      fi
+    fi
+  done
+
+  if [[ "${ENABLE_LOGS_UI:-false}" == "true" ]]; then
+    local logs_tls="" logs_loc=$'    proxy_read_timeout 3600s;\n'
+    if [[ "${LOGS_AUTH_MODE:-1}" == "2" ]]; then
+      logs_loc+=$'    auth_basic "sGTM Logs";\n    auth_basic_user_file /etc/nginx/.htpasswd-sgtm-logs;\n'
+    else
+      logs_tls=$'\n  ssl_client_certificate /etc/ssl/cloudflare-origin-pull.pem;\n  ssl_verify_client on;\n'
+    fi
+    if write_https_vhost "$LOGS_DOMAIN" "$LOGS_UI_PORT" "true" "$logs_tls" "$logs_loc"; then
+      upgraded="true"
+      if [[ "${CF_AUTO_DNS:-false}" == "true" && -n "${CF_API_TOKEN:-}" ]]; then
+        cf_upsert_a_record "$LOGS_DOMAIN" "$VPS_IP" "true" && step "Proxied: ${LOGS_DOMAIN}" || true
+        cf_set_ssl_strict "$LOGS_DOMAIN" || true
+        if [[ "${LOGS_AUTH_MODE:-1}" == "1" ]]; then
+          cf_enable_origin_pulls "$LOGS_DOMAIN" && step "Enabled Authenticated Origin Pulls for ${LOGS_DOMAIN}" || true
+        fi
+      fi
+    fi
+  fi
+
+  if [[ "$changed" == "true" || "$upgraded" == "true" ]]; then
+    "${SCRIPT_DIR}/sync-nginx" --reload
+  fi
+
+  return "$pending_count"
+}
+
+install_ssl_timer() {
+  $SUDO tee /etc/systemd/system/sgtm-deploy-ssl.service >/dev/null <<EOF
+[Unit]
+Description=sGTM Deploy Deferred Certbot SSL Watcher
+After=network-online.target nginx.service
+
+[Service]
+Type=oneshot
+User=${APP_USER}
+WorkingDirectory=${SCRIPT_DIR}
+ExecStart=${SCRIPT_DIR}/bootstrap.sh --ssl --quiet
+EOF
+
+  $SUDO tee /etc/systemd/system/sgtm-deploy-ssl.timer >/dev/null <<'EOF'
+[Unit]
+Description=Run sGTM Deploy SSL check every minute until all certificates are issued
+
+[Timer]
+OnBootSec=30s
+OnUnitActiveSec=60s
+Unit=sgtm-deploy-ssl.service
+
+[Install]
+WantedBy=timers.target
+EOF
+
+  $SUDO systemctl daemon-reload
+  $SUDO systemctl enable --now sgtm-deploy-ssl.timer
+  say "Installed background SSL watcher (sgtm-deploy-ssl.timer) — Certbot will run automatically once DNS resolves."
+}
+
+disable_ssl_timer_if_done() {
+  if $SUDO systemctl is-enabled sgtm-deploy-ssl.timer >/dev/null 2>&1; then
+    $SUDO systemctl disable --now sgtm-deploy-ssl.timer >/dev/null 2>&1 || true
+    $SUDO rm -f /etc/systemd/system/sgtm-deploy-ssl.timer /etc/systemd/system/sgtm-deploy-ssl.service
+    $SUDO systemctl daemon-reload >/dev/null 2>&1 || true
+  fi
+}
+
+setup_ufw_and_start() {
+  local allow_ufw_enable="${1:-false}" i
+  $SUDO ufw allow OpenSSH >/dev/null || true
+  $SUDO ufw allow 80/tcp >/dev/null || true
+  $SUDO ufw allow 443/tcp >/dev/null || true
+  if [[ "${ENABLE_LOGS_UI:-false}" == "true" ]]; then
+    for (( i = 0; i < SGTM_COUNT; i++ )); do
+      local mitm_port=$((8200 + i))
+      $SUDO ufw allow from 172.18.0.0/16 to 172.18.0.1 port "$mitm_port" proto tcp >/dev/null || true
+    done
+  fi
+  if $SUDO ufw status | grep -qi "inactive"; then
+    if [[ "$allow_ufw_enable" == "true" ]] || confirm "UFW firewall is inactive. Enable UFW now?"; then
+      $SUDO ufw --force enable
+    fi
+  fi
+
+  "${SCRIPT_DIR}/sgtm" start
+
+  if [[ "${ENABLE_LOGS_UI:-false}" == "true" ]]; then
+    local node_bin
+    node_bin="$(command -v node)"
+    $SUDO tee /etc/systemd/system/sgtm-logs-viewer.service >/dev/null <<EOF
+[Unit]
+Description=sGTM Logs Viewer and Tap/MITM Proxies
+After=network-online.target docker.service
+Wants=network-online.target
+Requires=docker.service
+
+[Service]
+Type=simple
+User=${APP_USER}
+WorkingDirectory=${SCRIPT_DIR}/logs-viewer
+Environment=LOGS_UI_PORT=${LOGS_UI_PORT}
+Environment=LOGS_ENABLE_PROXIES=1
+Environment=LOGS_PROXY_HOST=172.18.0.1
+Environment=LOGS_RETENTION_HOURS=${LOGS_RETENTION_HOURS}
+ExecStartPre=/bin/bash -c 'for i in \$(seq 1 30); do ip -o -4 addr show | grep -q "172\\.18\\.0\\.1/" && exit 0; sleep 1; done; exit 1'
+ExecStart=${node_bin} src/server.ts
+Restart=always
+RestartSec=3
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    $SUDO systemctl daemon-reload
+    $SUDO systemctl enable --now sgtm-logs-viewer
+    "${SCRIPT_DIR}/sgtm" restart
+  fi
+
+  "${SCRIPT_DIR}/sgtm" test || true
+}
+
+write_instruction_guides() {
+  local inst_dir="${SCRIPT_DIR}/instructions" i slug domain preview_domain cf_proxied web_id tag_path
+  mkdir -p "$inst_dir"
+
+  {
+    printf '# Client Cloudflare Handoff — Step 1: Initial DNS Setup (Before SSL Issuance)\n\n'
+    printf 'Please log in to the Cloudflare Dashboard (`https://dash.cloudflare.com/`), select your domain, and go to **DNS** -> **Records** -> **Add record**.\n\n'
+    printf 'Add the following **`A` records** with **Proxy status set to `DNS only` (grey cloud — NOT Proxied/orange cloud yet)** so Let'\''s Encrypt can issue the initial SSL certificates:\n\n'
+    printf '| Type | Name | IPv4 address | TTL | Proxy status |\n'
+    printf '| :--- | :--- | :--- | :--- | :--- |\n'
+    for (( i = 0; i < SGTM_COUNT; i++ )); do
+      eval "domain=\"\$SGTM_${i}_DOMAIN\""
+      eval "preview_domain=\"\$SGTM_${i}_PREVIEW_DOMAIN\""
+      printf '| `A` | `%s` | `%s` | `Auto` | **DNS only** (grey cloud) |\n' "$domain" "$VPS_IP"
+      [[ -n "$preview_domain" ]] && printf '| `A` | `%s` | `%s` | `Auto` | **DNS only** (grey cloud) |\n' "$preview_domain" "$VPS_IP"
+    done
+    if [[ "${ENABLE_LOGS_UI:-false}" == "true" ]]; then
+      printf '| `A` | `%s` | `%s` | `Auto` | **DNS only** (grey cloud) |\n' "$LOGS_DOMAIN" "$VPS_IP"
+    fi
+    printf '\n> **Important:** Do not turn on the orange cloud yet. Once SSL certificates are issued (`./bootstrap.sh --ssl`), switch proxied domains using `instructions/cloudflare-setup.md`.\n'
+  } > "${inst_dir}/cloudflare-step1-dns-handoff.md"
+
+  {
+    printf '# Website GTM Snippets\n\n'
+    for (( i = 0; i < SGTM_COUNT; i++ )); do
+      eval "slug=\"\$SGTM_${i}_SLUG\""
+      eval "domain=\"\$SGTM_${i}_DOMAIN\""
+      eval "web_id=\"\$SGTM_${i}_WEB_ID\""
+      eval "tag_path=\"\$SGTM_${i}_TAG_PATH\""
+      local display_id="${web_id:-GTM-XXXXXXX}"
+      cat <<EOF
+## ${slug} (\`https://${domain}\`)
+
+### 1. Paste in \`<head>\` (as high as possible)
+\`\`\`html
+<script>(function(w,d,s,l,i){w[l]=w[l]||[];w[l].push({'gtm.start':
+new Date().getTime(),event:'gtm.js'});var f=d.getElementsByTagName(s)[0],
+j=d.createElement(s),dl=l!='dataLayer'?'&l='+l:'';j.async=true;j.src=
+'https://${domain}${tag_path}?id='+i+dl;f.parentNode.insertBefore(j,f);
+})(window,document,'script','dataLayer','${display_id}');</script>
+\`\`\`
+
+### 2. Paste immediately after \`<body>\`
+\`\`\`html
+<noscript><iframe src="https://${domain}/ns.html?id=${display_id}"
+height="0" width="0" style="display:none;visibility:hidden"></iframe></noscript>
+\`\`\`
+
+### 3. Web GTM Google Tag setting
+Set **\`server_container_url\`** (transport URL) to: \`https://${domain}\`
+
+EOF
+    done
+  } > "${inst_dir}/gtm-website-snippets.md"
+
+  {
+    printf '# Cloudflare Post-Install Cutover Guide (Client Handoff)\n\n'
+    printf 'Now that origin SSL certificates are installed on `%s`, please complete these steps in the [Cloudflare Dashboard](https://dash.cloudflare.com/) for each zone:\n\n' "$VPS_IP"
+
+    printf '## 1. Enable Cloudflare Proxy (Orange Cloud)\n\n'
+    printf 'Go to **DNS** -> **Records**, edit each record below, toggle **Proxy status** from **DNS only (grey)** to **Proxied (orange)**, and click **Save**:\n\n'
+    local has_proxied="false"
+    for (( i = 0; i < SGTM_COUNT; i++ )); do
+      eval "domain=\"\$SGTM_${i}_DOMAIN\""
+      eval "preview_domain=\"\$SGTM_${i}_PREVIEW_DOMAIN\""
+      eval "cf_proxied=\"\$SGTM_${i}_CF_PROXIED\""
+      if [[ "$cf_proxied" == "true" ]]; then
+        has_proxied="true"
+        printf -- '- `%s` -> `A` `%s` (**Proxied**)\n' "$domain" "$VPS_IP"
+        [[ -n "$preview_domain" ]] && printf -- '- `%s` -> `A` `%s` (**Proxied**)\n' "$preview_domain" "$VPS_IP"
+      fi
+    done
+    if [[ "${ENABLE_LOGS_UI:-false}" == "true" ]]; then
+      has_proxied="true"
+      printf -- '- `%s` -> `A` `%s` (**Proxied**)\n' "$LOGS_DOMAIN" "$VPS_IP"
+    fi
+    [[ "$has_proxied" == "false" ]] && printf '*(No domains were marked as Cloudflare-proxied.)*\n'
+
+    cat <<'EOF'
+
+## 2. Set SSL/TLS Encryption Mode to Full (strict)
+
+1. Select your domain in **Cloudflare Dashboard** -> **SSL/TLS** -> **Overview**.
+2. Click **Configure** (if automatic mode is active) and select **Full (strict)**.
+   - *Do NOT use **Flexible** (causes HTTPS redirect loops) or plain **Full** (skips origin certificate validation).*
+EOF
+
+    if [[ "${ENABLE_LOGS_UI:-false}" == "true" && "${LOGS_AUTH_MODE:-1}" == "1" ]]; then
+      cat <<EOF
+
+## 3. Enable Authenticated Origin Pulls (Protects \`${LOGS_DOMAIN}\` from Direct-IP Bypass)
+
+1. Go to **SSL/TLS** -> **Origin Server**.
+2. Locate **Authenticated Origin Pulls** and switch it to **On** (Global).
+
+## 4. Protect \`${LOGS_DOMAIN}\` with Cloudflare Zero Trust Access
+
+1. Open **Zero Trust** (\`https://one.dash.cloudflare.com/\`) -> **Access controls** -> **Applications**.
+2. Click **Create new application** -> **Self-hosted and private**.
+3. Under **Add public hostname**, enter \`${LOGS_DOMAIN}\`.
+4. Click **Create new policy** (Action: \`Allow\`, Include: **Emails**) and publish.
+EOF
+    fi
+  } > "${inst_dir}/cloudflare-setup.md"
+
+  {
+    printf '# GTM Server Container Checklist\n\n'
+    for (( i = 0; i < SGTM_COUNT; i++ )); do
+      eval "slug=\"\$SGTM_${i}_SLUG\""
+      eval "domain=\"\$SGTM_${i}_DOMAIN\""
+      eval "preview_domain=\"\$SGTM_${i}_PREVIEW_DOMAIN\""
+      eval "cf_proxied=\"\$SGTM_${i}_CF_PROXIED\""
+      eval "web_id=\"\$SGTM_${i}_WEB_ID\""
+      eval "tag_path=\"\$SGTM_${i}_TAG_PATH\""
+      local display_web_id="${web_id:-GTM-XXXXXXX}"
+      printf '## %s (`sgtm-%s`)\n\n' "$slug" "$slug"
+      printf '### 1. Container Settings & Provisioning\n'
+      printf -- '1. In Google Tag Manager (`https://tagmanager.google.com/`), open your **Server** container -> **Admin -> Container Settings**.\n'
+      printf -- '2. Under **Set up your tagging server**, confirm **Manually provision tagging server** was used for `CONTAINER_CONFIG`.\n'
+      printf -- '3. Under **Server container URLs**, add `https://%s` and click **Save**.\n' "$domain"
+      if [[ -n "$preview_domain" ]]; then
+        printf -- '4. Preview server is already wired via `PREVIEW_SERVER_URL=https://%s` (do **not** add the preview URL to Server container URLs).\n' "$preview_domain"
+      fi
+      printf '\n### 2. Google Tag Manager: Web Container Client Setup\n'
+      printf -- '1. In the Server container workspace, go to **Clients -> New** (or edit **Google Tag Manager: Web Container**).\n'
+      printf -- '2. **Allowed Container IDs**: Click **Add Container ID** and manually enter `%s`.\n' "$display_web_id"
+      printf -- '3. **Tag serving path**: Set to `%s`.\n' "$tag_path"
+      printf -- '4. **Enable region-specific settings**: Leave **unchecked**.\n'
+      if [[ "$cf_proxied" == "true" ]]; then
+        printf -- '5. **Compress HTTP response**: **Deselect / uncheck** (Cloudflare proxies `%s`).\n' "$domain"
+      else
+        printf -- '5. **Compress HTTP response**: Leave enabled or disable as needed.\n'
+      fi
+      printf -- '6. Save the client, then **Submit -> Publish** the workspace.\n\n'
+    done
+    printf '## Day-2 CLI Commands\n\n```bash\nsgtm status\nsgtm test\nsgtm update\nsgtm logs\n```\n'
+  } > "${inst_dir}/gtm-server-container-checklist.md"
+
+  if [[ "${INSTALL_AGENT_TOOLS:-false}" == "true" ]]; then
+    cat > "${inst_dir}/agent-automation.md" <<'EOF'
+# AI Agent Automation Prompt (Cloudflare + GTM MCPs)
+
+Paste this prompt into an AI agent session with `cloudflare-api` MCP, `google-tag-manager` MCP (`https://gtm-mcp.stape.ai/mcp`), and `cloudflare/skills` loaded:
+
+1. Use the `google-tag-manager` MCP to inspect our Server and Web GTM containers (`CONTAINER_CONFIG`, Web GTM ID, Tag Serving Path, Server container URLs).
+2. Use the `cloudflare-api` MCP to verify DNS `A` records are **Proxied**, SSL/TLS is **Full (strict)**, **Authenticated Origin Pulls** is On, and Zero Trust **Access** protects the Logs Viewer domain.
+EOF
+  fi
+}
+
+load_json_config() {
+  local cfg_path="$1"
+  if [[ ! -f "$cfg_path" ]]; then
+    warn "Config file not found: ${cfg_path}"
+    warn "Copy sgtm-deploy.example.json to sgtm-deploy.json and fill in your values."
+    exit 1
+  fi
+  if ! command -v python3 >/dev/null 2>&1; then
+    $SUDO apt-get -o DPkg::Lock::Timeout=120 update && $SUDO apt-get -o DPkg::Lock::Timeout=120 install -y python3
+  fi
+  local parsed_env
+  parsed_env="$(python3 - "$cfg_path" <<'PY'
+import json, shlex, sys
+
+with open(sys.argv[1], "r", encoding="utf-8") as f:
+    cfg = json.load(f)
+
+def emit(k, v):
+    print(f"write_env {shlex.quote(str(k))} {shlex.quote(str(v))}")
+
+if cfg.get("appUser"): emit("APP_USER", cfg["appUser"])
+if cfg.get("vpsIp"): emit("VPS_IP", cfg["vpsIp"])
+if cfg.get("certbotEmail"): emit("CERTBOT_EMAIL", cfg["certbotEmail"])
+if cfg.get("basePort"): emit("SGTM_BASE_PORT", str(cfg["basePort"]))
+if "localOnly" in cfg: emit("SGTM_LOCAL_ONLY", "true" if cfg["localOnly"] else "false")
+if "createSwap" in cfg: emit("CREATE_SWAP", "true" if cfg["createSwap"] else "false")
+
+cf_tok = cfg.get("cloudflareApiToken") or ""
+if cf_tok:
+    emit("CF_API_TOKEN", cf_tok)
+    emit("CF_AUTO_DNS", "true")
+else:
+    emit("CF_AUTO_DNS", "false")
+
+lv = cfg.get("logsViewer") or {}
+lv_enabled = bool(lv.get("enabled", False))
+emit("ENABLE_LOGS_UI", "true" if lv_enabled else "false")
+if lv_enabled:
+    if not lv.get("domain"):
+        raise SystemExit("logsViewer.domain is required when logsViewer.enabled is true")
+    emit("LOGS_DOMAIN", lv["domain"])
+    emit("LOGS_UI_PORT", str(lv.get("port", 8090)))
+    emit("LOGS_RETENTION_HOURS", str(lv.get("retentionHours", 0)))
+    auth_mode = "2" if lv.get("authMode") == "basic-auth" else "1"
+    emit("LOGS_AUTH_MODE", auth_mode)
+    ba = lv.get("basicAuth") or {}
+    if ba.get("username"): emit("LOGS_BASIC_USER", ba["username"])
+    if ba.get("password"): emit("LOGS_BASIC_PASS", ba["password"])
+
+servers = cfg.get("servers") or []
+if not servers:
+    raise SystemExit("servers array in config must contain at least one server")
+
+emit("SGTM_COUNT", str(len(servers)))
+for i, s in enumerate(servers):
+    slug = "".join(c for c in str(s.get("slug", "")).lower() if c.isalnum() or c == "-")
+    if not slug or not s.get("domain") or not s.get("containerConfig"):
+        raise SystemExit(f"Server #{i+1} requires slug, domain, and containerConfig")
+    emit(f"SGTM_{i}_SLUG", slug)
+    emit(f"SGTM_{i}_DOMAIN", s["domain"])
+    emit(f"SGTM_{i}_PREVIEW_DOMAIN", s.get("previewDomain") or "")
+    emit(f"SGTM_{i}_CONFIG", s["containerConfig"])
+    emit(f"SGTM_{i}_CF_PROXIED", "true" if s.get("cloudflareProxied", True) else "false")
+    emit(f"SGTM_{i}_WEB_ID", s.get("webGtmId") or "")
+    emit(f"SGTM_{i}_TAG_PATH", s.get("tagServingPath") or "/gtm.js")
+PY
+)"
+  eval "$parsed_env"
+}
+
+# ── Load existing .env ────────────────────────────────────────────────────
+if [[ -f "$ENV_FILE" ]]; then
+  set -a
+  # shellcheck disable=SC1090
+  source "$ENV_FILE"
+  set +a
+fi
+
+local BASE_PORT="${CLI_BASE_PORT:-${SGTM_BASE_PORT:-8080}}"
+local LOCAL_ONLY="${CLI_LOCAL_ONLY:-${SGTM_LOCAL_ONLY:-false}}"
+[[ -n "$CLI_BASE_PORT" ]] && write_env SGTM_BASE_PORT "$BASE_PORT"
+[[ -n "$CLI_LOCAL_ONLY" ]] && write_env SGTM_LOCAL_ONLY "$LOCAL_ONLY"
+
+# ── Mode 1: --ssl (Deferred Certbot + HTTPS Cutover) ──────────────────────
+if [[ "$SSL_ONLY_MODE" == "true" ]]; then
+  [[ -n "${VPS_IP:-}" ]] || VPS_IP="$(curl -4s --max-time 3 https://ifconfig.me || true)"
+  [[ -n "${SGTM_COUNT:-}" ]] || { warn "No .env state found; run --apply or interactive wizard first."; exit 1; }
+  local pending=0
+  run_ssl_pass "true" || pending=$?
+  if (( pending == 0 )); then
+    disable_ssl_timer_if_done
+    [[ "$QUIET_MODE" == "true" ]] || say "All domains have SSL certificates and HTTPS Nginx configs."
+  else
+    [[ "$QUIET_MODE" == "true" ]] || warn "${pending} domain(s) still waiting on DNS propagation / Certbot."
+  fi
+  exit 0
+fi
+
+# ── Mode 2: --apply (Unattended Stape-Style Provisioning) ─────────────────
+if [[ "$APPLY_MODE" == "true" ]]; then
+  exec > >(tee -a "${SCRIPT_DIR}/bootstrap.log") 2>&1
+  if [[ -n "$SUDO" ]]; then $SUDO -v; fi
+
+  say "Loading declarative config from ${CONFIG_FILE}..."
+  load_json_config "$CONFIG_FILE"
+
+  # Re-source ENV_FILE so all parsed variables are in scope
+  set -a
+  # shellcheck disable=SC1090
+  source "$ENV_FILE"
+  set +a
+
+  APP_USER="${APP_USER:-$(id -un)}"
+  write_env APP_USER "$APP_USER"
+  VPS_IP="${VPS_IP:-$(curl -4s --max-time 3 https://ifconfig.me || true)}"
+  [[ -n "$VPS_IP" ]] || { warn "Could not determine VPS_IP. Set vpsIp in ${CONFIG_FILE}."; exit 1; }
+  write_env VPS_IP "$VPS_IP"
+  BASE_PORT="${CLI_BASE_PORT:-${SGTM_BASE_PORT:-8080}}"
+  LOCAL_ONLY="${CLI_LOCAL_ONLY:-${SGTM_LOCAL_ONLY:-false}}"
+
+  install_host_packages
+  if [[ "${CREATE_SWAP:-true}" == "true" ]]; then
+    ensure_swapfile
+  fi
+
+  if [[ "${ENABLE_LOGS_UI:-false}" == "true" ]]; then
+    setup_logs_viewer_files
+  fi
+
+  if [[ "${CF_AUTO_DNS:-false}" == "true" && -n "${CF_API_TOKEN:-}" ]]; then
+    say "Ensuring Cloudflare DNS A records start unproxied for Certbot..."
+    local i domain preview_domain
+    for (( i = 0; i < SGTM_COUNT; i++ )); do
+      eval "domain=\"\$SGTM_${i}_DOMAIN\""
+      eval "preview_domain=\"\$SGTM_${i}_PREVIEW_DOMAIN\""
+      cf_upsert_a_record "$domain" "$VPS_IP" "false" && step "Unproxied A: ${domain} -> ${VPS_IP}" || true
+      [[ -n "$preview_domain" ]] && { cf_upsert_a_record "$preview_domain" "$VPS_IP" "false" && step "Unproxied A: ${preview_domain} -> ${VPS_IP}" || true; }
+    done
+    [[ "${ENABLE_LOGS_UI:-false}" == "true" ]] && { cf_upsert_a_record "$LOGS_DOMAIN" "$VPS_IP" "false" && step "Unproxied A: ${LOGS_DOMAIN} -> ${VPS_IP}" || true; }
+  fi
+
+  generate_compose_clis_and_http_nginx
+  setup_ufw_and_start "true"
+
+  local pending=0
+  run_ssl_pass "true" || pending=$?
+  if (( pending > 0 )); then
+    if [[ "$NO_SSL_TIMER" != "true" && "$LOCAL_ONLY" != "true" ]]; then
+      install_ssl_timer
+    else
+      warn "${pending} domain(s) deferred; run './bootstrap.sh --ssl' once DNS points to ${VPS_IP}."
+    fi
+  else
+    disable_ssl_timer_if_done
+  fi
+
+  write_instruction_guides
+  mark_stage_done "$TOTAL_STAGES"
+  finish
+  say "Next steps saved in ${SCRIPT_DIR}/instructions/ (see cloudflare-step1-dns-handoff.md, cloudflare-setup.md, gtm-server-container-checklist.md, gtm-website-snippets.md)."
+  exit 0
+fi
+
+# ── Mode 3: Interactive 9-Stage /wizard ───────────────────────────────────
 local RESUME_STAGE=0
 if [[ "$FRESH_RUN" == "true" ]]; then
   write_env COMPLETED_STAGE "0"
@@ -341,18 +1382,6 @@ else
     fi
   fi
 fi
-
-if [[ -f "$ENV_FILE" ]]; then
-  set -a
-  # shellcheck disable=SC1090
-  source "$ENV_FILE"
-  set +a
-fi
-
-local BASE_PORT="${CLI_BASE_PORT:-${SGTM_BASE_PORT:-8080}}"
-local LOCAL_ONLY="${CLI_LOCAL_ONLY:-${SGTM_LOCAL_ONLY:-false}}"
-[[ -n "$CLI_BASE_PORT" ]] && write_env SGTM_BASE_PORT "$BASE_PORT"
-[[ -n "$CLI_LOCAL_ONLY" ]] && write_env SGTM_LOCAL_ONLY "$LOCAL_ONLY"
 
 should_run_stage() {
   local n="$1"
@@ -401,32 +1430,12 @@ fi
 write_env VPS_IP "$VPS_IP"
 
 if confirm "Install/update Docker, Nginx, Certbot, OpenSSL, UFW, and utilities via apt?"; then
-  $SUDO apt-get -o DPkg::Lock::Timeout=120 update
-  $SUDO apt-get -o DPkg::Lock::Timeout=120 install -y ca-certificates curl gnupg lsb-release nginx certbot python3-certbot-nginx openssl ufw apache2-utils
-
-  if ! command -v docker >/dev/null 2>&1; then
-    $SUDO apt-get -o DPkg::Lock::Timeout=120 install -y docker.io || curl -fsSL https://get.docker.com | $SUDO sh
-  fi
-
-  if ! docker compose version >/dev/null 2>&1 && ! $SUDO docker compose version >/dev/null 2>&1; then
-    $SUDO apt-get -o DPkg::Lock::Timeout=120 install -y docker-compose-plugin || $SUDO apt-get -o DPkg::Lock::Timeout=120 install -y docker-compose-v2 || curl -fsSL https://get.docker.com | $SUDO sh
-  fi
-
-  $SUDO systemctl enable --now docker
-  $SUDO usermod -aG docker "$APP_USER" 2>/dev/null || true
+  install_host_packages
 fi
 
 if [[ -z "$(swapon --show 2>/dev/null || true)" ]]; then
   if confirm "No swap detected. Create a 2 GB /swapfile to guard against OOM?"; then
-    $SUDO fallocate -l 2G /swapfile || $SUDO dd if=/dev/zero of=/swapfile bs=1M count=2048 status=progress
-    $SUDO chmod 600 /swapfile
-    $SUDO mkswap /swapfile
-    $SUDO swapon /swapfile
-    if ! grep -q '^/swapfile ' /etc/fstab; then
-      echo '/swapfile none swap sw 0 0' | $SUDO tee -a /etc/fstab >/dev/null
-    fi
-    echo 'vm.swappiness=10' | $SUDO tee /etc/sysctl.d/99-swappiness.conf >/dev/null
-    $SUDO sysctl -p /etc/sysctl.d/99-swappiness.conf >/dev/null || true
+    ensure_swapfile
   fi
 fi
 mark_stage_done 1
@@ -515,7 +1524,6 @@ if confirm "Install Cloudflare skills (npx skills add cloudflare/skills) and reg
     ' "${SCRIPT_DIR}/.mcp.json"
   fi
   say "Registered 'cloudflare-api' and 'google-tag-manager' MCP servers."
-  note "Note: Bash cannot invoke an AI agent MCP session directly; instructions/agent-automation.md will be generated so your AI agent can query CONTAINER_CONFIG, Web GTM IDs, Tag Serving Paths, and Cloudflare Access."
 fi
 write_env INSTALL_AGENT_TOOLS "$INSTALL_AGENT_TOOLS"
 
@@ -537,7 +1545,7 @@ write_env CF_AUTO_DNS "$CF_AUTO_DNS"
 mark_stage_done 2
 fi
 
-# ── Stage 3: Define sGTM Servers (Loop) ───────────────────────────────────
+# ── Stage 3: Configure sGTM Tagging Servers ───────────────────────────────
 if should_run_stage 3; then
 stage "Configure sGTM Tagging Servers"
 say "Add each sGTM tagging server you want to host (at least one)."
@@ -659,37 +1667,10 @@ if confirm "Install the sGTM Logs Viewer UI and tap/MITM capture proxies?"; then
     LOGS_BASIC_USER="${LOGS_BASIC_USER:-admin}"
     write_env LOGS_BASIC_USER "$LOGS_BASIC_USER"
     ask_secret LOGS_BASIC_PASS "Basic Auth password:"
-    $SUDO htpasswd -bc /etc/nginx/.htpasswd-sgtm-logs "$LOGS_BASIC_USER" "$LOGS_BASIC_PASS"
-    $SUDO chown root:www-data /etc/nginx/.htpasswd-sgtm-logs
-    $SUDO chmod 640 /etc/nginx/.htpasswd-sgtm-logs
-  else
-    $SUDO mkdir -p /etc/ssl
-    $SUDO curl -fsSL https://developers.cloudflare.com/ssl/static/authenticated_origin_pull_ca.pem \
-      -o /etc/ssl/cloudflare-origin-pull.pem
-    $SUDO chmod 644 /etc/ssl/cloudflare-origin-pull.pem
+    write_env LOGS_BASIC_PASS "$LOGS_BASIC_PASS"
   fi
 
-  ensure_node24
-
-  local servers_json="${SCRIPT_DIR}/logs-viewer/servers.json"
-  {
-    printf '[\n'
-    local i
-    for (( i = 0; i < SGTM_COUNT; i++ )); do
-      eval "slug=\"\$SGTM_${i}_SLUG\""
-      eval "domain=\"\$SGTM_${i}_DOMAIN\""
-      local target_port=$((BASE_PORT + 2 * i))
-      local tap_port=$((8100 + i))
-      local mitm_port=$((8200 + i))
-      local comma=","
-      (( i == SGTM_COUNT - 1 )) && comma=""
-      printf '  { "name": "sgtm-%s", "publicHost": "%s", "targetPort": %d, "tapPort": %d, "mitmPort": %d }%s\n' \
-        "$slug" "$domain" "$target_port" "$tap_port" "$mitm_port" "$comma"
-    done
-    printf ']\n'
-  } > "$servers_json"
-
-  (cd "${SCRIPT_DIR}/logs-viewer" && npm ci && npm run build && node src/server.ts --init-ca)
+  setup_logs_viewer_files
 fi
 write_env ENABLE_LOGS_UI "$ENABLE_LOGS_UI"
 mark_stage_done 4
@@ -698,776 +1679,72 @@ fi
 # ── Stage 5: Cloudflare DNS Setup (Before Certbot) ────────────────────────
 if should_run_stage 5; then
 stage "Cloudflare DNS Setup (Before Certbot)"
-if [[ "$CF_AUTO_DNS" == "true" && -n "${CF_API_TOKEN:-}" ]]; then
+if [[ "${CF_AUTO_DNS:-false}" == "true" && -n "${CF_API_TOKEN:-}" ]]; then
   say "Creating/updating DNS A records as DNS only (unproxied / grey cloud) for Certbot..."
+  local i domain preview_domain
   for (( i = 0; i < SGTM_COUNT; i++ )); do
     eval "domain=\"\$SGTM_${i}_DOMAIN\""
     eval "preview_domain=\"\$SGTM_${i}_PREVIEW_DOMAIN\""
     cf_upsert_a_record "$domain" "$VPS_IP" "false" && step "Unproxied A record ready: ${domain} -> ${VPS_IP}" || SKIPPED+=("Set unproxied A record for ${domain} -> ${VPS_IP}")
-    if [[ -n "$preview_domain" ]]; then
-      cf_upsert_a_record "$preview_domain" "$VPS_IP" "false" && step "Unproxied A record ready: ${preview_domain} -> ${VPS_IP}" || SKIPPED+=("Set unproxied A record for ${preview_domain} -> ${VPS_IP}")
-    fi
+    [[ -n "$preview_domain" ]] && { cf_upsert_a_record "$preview_domain" "$VPS_IP" "false" && step "Unproxied A record ready: ${preview_domain} -> ${VPS_IP}" || SKIPPED+=("Set unproxied A record for ${preview_domain} -> ${VPS_IP}"); }
   done
-  if [[ "$ENABLE_LOGS_UI" == "true" ]]; then
+  if [[ "${ENABLE_LOGS_UI:-false}" == "true" ]]; then
     cf_upsert_a_record "$LOGS_DOMAIN" "$VPS_IP" "false" && step "Unproxied A record ready: ${LOGS_DOMAIN} -> ${VPS_IP}" || SKIPPED+=("Set unproxied A record for ${LOGS_DOMAIN} -> ${VPS_IP}")
   fi
   note "Waiting 5s for DNS propagation..."
   sleep 5
 else
-  mkdir -p "${SCRIPT_DIR}/instructions"
-  local step1_doc="${SCRIPT_DIR}/instructions/cloudflare-step1-dns-handoff.md"
-  {
-    printf '# Client Cloudflare Handoff — Step 1: Initial DNS Setup (Before SSL Issuance)\n\n'
-    printf 'Please log in to the Cloudflare Dashboard (`https://dash.cloudflare.com/`), select your domain, and go to **DNS** -> **Records** -> **Add record**.\n\n'
-    printf 'Add the following **`A` records** with **Proxy status set to `DNS only` (grey cloud — NOT Proxied/orange cloud yet)** so Let'\''s Encrypt can issue the initial SSL certificates:\n\n'
-    printf '| Type | Name | IPv4 address | TTL | Proxy status |\n'
-    printf '| :--- | :--- | :--- | :--- | :--- |\n'
-    for (( i = 0; i < SGTM_COUNT; i++ )); do
-      eval "domain=\"\$SGTM_${i}_DOMAIN\""
-      eval "preview_domain=\"\$SGTM_${i}_PREVIEW_DOMAIN\""
-      printf '| `A` | `%s` | `%s` | `Auto` | **DNS only** (grey cloud) |\n' "$domain" "$VPS_IP"
-      [[ -n "$preview_domain" ]] && printf '| `A` | `%s` | `%s` | `Auto` | **DNS only** (grey cloud) |\n' "$preview_domain" "$VPS_IP"
-    done
-    if [[ "$ENABLE_LOGS_UI" == "true" ]]; then
-      printf '| `A` | `%s` | `%s` | `Auto` | **DNS only** (grey cloud) |\n' "$LOGS_DOMAIN" "$VPS_IP"
-    fi
-    printf '\n> **Important:** Do not turn on the orange cloud yet. Once the SSL certificates are issued, we will send Step 2 to switch them to Proxied and enable Full (strict) TLS.\n'
-  } > "$step1_doc"
-
+  write_instruction_guides
   say "Send instructions/cloudflare-step1-dns-handoff.md to your client (or add these DNS 'A' records yourself):"
-  note "Keep Proxy status = DNS only (grey cloud) during Certbot HTTP-01 verification so Let's Encrypt reaches port 80 directly."
+  note "Keep Proxy status = DNS only (grey cloud) during Certbot HTTP-01 verification."
   open_url "https://dash.cloudflare.com/"
-
-  local i
+  local i domain preview_domain
   for (( i = 0; i < SGTM_COUNT; i++ )); do
     eval "domain=\"\$SGTM_${i}_DOMAIN\""
     eval "preview_domain=\"\$SGTM_${i}_PREVIEW_DOMAIN\""
     step "A  ${domain}  ->  ${VPS_IP}  (DNS only / grey cloud)"
     [[ -n "$preview_domain" ]] && step "A  ${preview_domain}  ->  ${VPS_IP}  (DNS only / grey cloud)"
   done
-  if [[ "$ENABLE_LOGS_UI" == "true" ]]; then
-    step "A  ${LOGS_DOMAIN}  ->  ${VPS_IP}  (DNS only / grey cloud)"
-  fi
-  pause "Press Enter once all DNS A records are created and resolving..."
+  [[ "${ENABLE_LOGS_UI:-false}" == "true" ]] && step "A  ${LOGS_DOMAIN}  ->  ${VPS_IP}  (DNS only / grey cloud)"
+  pause "Press Enter once all DNS A records are created (or continue to generate HTTP configs + deferred SSL)..."
 fi
 mark_stage_done 5
 fi
 
-# ── Stage 6: Generate Compose, CLI, & Initial HTTP Nginx Configs ──────────
+# ── Stage 6: Generate Configs & Deploy Initial HTTP Nginx ─────────────────
 if should_run_stage 6; then
 stage "Generate Configs & Deploy Initial HTTP Nginx"
 say "Writing docker-compose.yml, sgtm CLI, sync-nginx, and HTTP-only Nginx vhosts..."
-
-local compose_file="${SCRIPT_DIR}/docker-compose.yml"
-{
-  printf 'services:\n'
-  for (( i = 0; i < SGTM_COUNT; i++ )); do
-    eval "slug=\"\$SGTM_${i}_SLUG\""
-    eval "preview_domain=\"\$SGTM_${i}_PREVIEW_DOMAIN\""
-    eval "config=\"\$SGTM_${i}_CONFIG\""
-    local target_port=$((BASE_PORT + 2 * i))
-    local preview_port=$((BASE_PORT + 1 + 2 * i))
-    local mitm_port=$((8200 + i))
-
-    if [[ -n "$preview_domain" ]]; then
-      cat <<EOF
-  sgtm-${slug}-preview:
-    image: gcr.io/cloud-tagging-10302018/gtm-cloud-image:stable
-    container_name: sgtm-${slug}-preview
-    restart: always
-    environment:
-      CONTAINER_CONFIG: "${config}"
-      RUN_AS_PREVIEW_SERVER: "true"
-      PORT: 8080
-    ports:
-      - "127.0.0.1:${preview_port}:8080"
-    healthcheck:
-      test: ["CMD", "/nodejs/bin/node", "-e", "fetch('http://localhost:8080/healthy').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
-      interval: 30s
-      timeout: 10s
-      retries: 3
-      start_period: 15s
-    logging:
-      driver: "json-file"
-      options:
-        max-size: "20m"
-        max-file: "5"
-
-EOF
-    fi
-
-    cat <<EOF
-  sgtm-${slug}:
-    image: gcr.io/cloud-tagging-10302018/gtm-cloud-image:stable
-    container_name: sgtm-${slug}
-    restart: always
-EOF
-    if [[ -n "$preview_domain" ]]; then
-      printf '    depends_on:\n      - sgtm-%s-preview\n' "$slug"
-    fi
-    cat <<EOF
-    environment:
-      CONTAINER_CONFIG: "${config}"
-      PORT: 8080
-EOF
-    if [[ -n "$preview_domain" ]]; then
-      printf '      PREVIEW_SERVER_URL: "https://%s"\n' "$preview_domain"
-    fi
-    if [[ "$ENABLE_LOGS_UI" == "true" ]]; then
-      cat <<EOF
-      HTTP_PROXY: "http://172.18.0.1:${mitm_port}"
-      HTTPS_PROXY: "http://172.18.0.1:${mitm_port}"
-      NO_PROXY: "localhost,127.0.0.1,metadata.google.internal,169.254.169.254"
-      NODE_EXTRA_CA_CERTS: "/etc/ssl/sgtm-logs-ca.crt"
-    volumes:
-      - "${SCRIPT_DIR}/logs-viewer/certs/ca.crt:/etc/ssl/sgtm-logs-ca.crt:ro"
-EOF
-    fi
-    cat <<EOF
-    ports:
-      - "127.0.0.1:${target_port}:8080"
-    healthcheck:
-      test: ["CMD", "/nodejs/bin/node", "-e", "fetch('http://localhost:8080/healthy').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
-      interval: 30s
-      timeout: 10s
-      retries: 3
-      start_period: 15s
-    logging:
-      driver: "json-file"
-      options:
-        max-size: "20m"
-        max-file: "5"
-
-EOF
-  done
-} > "$compose_file"
-
-local sgtm_compose_path="/opt/sgtm/docker-compose.yml"
-if [[ "$LOCAL_ONLY" == "true" ]]; then
-  sgtm_compose_path="$compose_file"
-  note "--local-only: skipping /opt/sgtm/docker-compose.yml symlink."
-else
-  $SUDO mkdir -p /opt/sgtm
-  $SUDO ln -sfn "$compose_file" /opt/sgtm/docker-compose.yml
-fi
-
-local all_services=""
-for (( i = 0; i < SGTM_COUNT; i++ )); do
-  eval "slug=\"\$SGTM_${i}_SLUG\""
-  eval "preview_domain=\"\$SGTM_${i}_PREVIEW_DOMAIN\""
-  [[ -n "$preview_domain" ]] && all_services+="sgtm-${slug}-preview "
-  all_services+="sgtm-${slug} "
-done
-
-cat > "${SCRIPT_DIR}/sgtm" <<EOF
-#!/usr/bin/env bash
-set -Eeuo pipefail
-
-readonly SCRIPT_NAME="\$(basename "\${BASH_SOURCE[0]}")"
-readonly SCRIPT_VERSION="2.0.0"
-readonly COMPOSE_FILE="${sgtm_compose_path}"
-
-log_info()    { printf "[INFO] %s\n" "\$*"; }
-log_success() { printf "[OK] %s\n" "\$*"; }
-log_warn()    { printf "[WARN] %s\n" "\$*" >&2; }
-log_error()   { printf "[ERROR] %s\n" "\$*" >&2; }
-
-run_docker() {
-  if ! command -v docker >/dev/null 2>&1; then
-    log_error "Docker is not installed or not found in PATH."
-    exit 1
-  fi
-  if docker info >/dev/null 2>&1; then
-    docker "\$@"
-  else
-    sudo docker "\$@"
-  fi
-}
-
-run_compose() {
-  if [[ ! -f "\$COMPOSE_FILE" ]]; then
-    log_error "Compose file not found: \${COMPOSE_FILE}"
-    exit 1
-  fi
-  run_docker compose -f "\$COMPOSE_FILE" "\$@"
-}
-
-resolve_services() {
-  local -r target="\$1"
-  case "\$target" in
-  all)
-    SERVICES=(${all_services})
-    ;;
-EOF
-
-for (( i = 0; i < SGTM_COUNT; i++ )); do
-  eval "slug=\"\$SGTM_${i}_SLUG\""
-  eval "preview_domain=\"\$SGTM_${i}_PREVIEW_DOMAIN\""
-  if [[ -n "$preview_domain" ]]; then
-    cat >> "${SCRIPT_DIR}/sgtm" <<EOF
-  ${slug})
-    SERVICES=(sgtm-${slug}-preview sgtm-${slug})
-    ;;
-  ${slug}-prod | sgtm-${slug})
-    SERVICES=(sgtm-${slug})
-    ;;
-  ${slug}-preview | sgtm-${slug}-preview)
-    SERVICES=(sgtm-${slug}-preview)
-    ;;
-EOF
-  else
-    cat >> "${SCRIPT_DIR}/sgtm" <<EOF
-  ${slug} | ${slug}-prod | sgtm-${slug})
-    SERVICES=(sgtm-${slug})
-    ;;
-EOF
-  fi
-done
-
-cat >> "${SCRIPT_DIR}/sgtm" <<'EOF'
-  *)
-    log_error "Unknown target '${target}'."
-    show_help >&2
-    exit 1
-    ;;
-  esac
-}
-
-show_status() {
-  run_compose ps -a --format "table {{.Name}}\t{{.Status}}\t{{.Ports}}"
-}
-
-test_endpoints() {
-  printf "\n=== Testing sGTM Health & Endpoint Status ===\n"
-EOF
-
-for (( i = 0; i < SGTM_COUNT; i++ )); do
-  eval "slug=\"\$SGTM_${i}_SLUG\""
-  eval "domain=\"\$SGTM_${i}_DOMAIN\""
-  eval "preview_domain=\"\$SGTM_${i}_PREVIEW_DOMAIN\""
-  local target_port=$((BASE_PORT + 2 * i))
-  local preview_port=$((BASE_PORT + 1 + 2 * i))
-  cat >> "${SCRIPT_DIR}/sgtm" <<EOF
-  printf "${slug} Local (http://127.0.0.1:${target_port}/healthy): "
-  if [[ "\$(curl -s -m 3 "http://127.0.0.1:${target_port}/healthy" || true)" == "ok" ]]; then
-    printf "200 OK\n"
-  else
-    printf "FAILED\n"
-  fi
-  printf "${slug} Public (https://${domain}/healthy): "
-  printf "HTTP %s\n" "\$(curl -s -o /dev/null -w "%{http_code}" -m 5 "https://${domain}/healthy" || echo "000")"
-EOF
-  if [[ -n "$preview_domain" ]]; then
-    cat >> "${SCRIPT_DIR}/sgtm" <<EOF
-  printf "${slug} Preview Local (http://127.0.0.1:${preview_port}/gtm/debug): "
-  printf "HTTP %s\n" "\$(curl -s -o /dev/null -w "%{http_code}" -m 3 "http://127.0.0.1:${preview_port}/gtm/debug" || echo "000")"
-  printf "${slug} Preview Public (https://${preview_domain}/gtm/debug): "
-  printf "HTTP %s\n" "\$(curl -s -o /dev/null -w "%{http_code}" -m 5 "https://${preview_domain}/gtm/debug" || echo "000")"
-EOF
-  fi
-done
-
-cat >> "${SCRIPT_DIR}/sgtm" <<'EOF'
-}
-
-show_help() {
-  cat <<USAGE
-Usage: ${SCRIPT_NAME} <command> [target] [options]
-Commands: start, stop, restart, update, rm, status, test, logs
-Options:  -n, --lines <N> | -h, --help | -v, --version
-USAGE
-}
-
-main() {
-  local cmd="${1:-status}" target="all" log_lines="50"
-  local -a SERVICES=()
-  case "$cmd" in
-  -h | --help | help) show_help; exit 0 ;;
-  -v | --version) printf "%s version %s\n" "$SCRIPT_NAME" "$SCRIPT_VERSION"; exit 0 ;;
-  esac
-  [[ $# -gt 0 ]] && shift
-  if [[ $# -gt 0 && "$1" != -* ]]; then target="$1"; shift; fi
-  while [[ $# -gt 0 ]]; do
-    case "$1" in
-    -n | --lines) log_lines="${2:?missing lines}"; shift 2 ;;
-    -h | --help) show_help; exit 0 ;;
-    *) log_error "Unknown option: $1"; exit 1 ;;
-    esac
-  done
-  case "$cmd" in
-  start)   resolve_services "$target"; run_compose up -d "${SERVICES[@]}" ;;
-  stop)    resolve_services "$target"; run_compose stop "${SERVICES[@]}" ;;
-  restart) resolve_services "$target"; run_compose restart "${SERVICES[@]}" ;;
-  update)  resolve_services "$target"; run_compose pull "${SERVICES[@]}"; run_compose up -d "${SERVICES[@]}" ;;
-  rm|remove) resolve_services "$target"; run_compose rm -sf "${SERVICES[@]}" ;;
-  status|ps) show_status ;;
-  test)    test_endpoints ;;
-  logs)    resolve_services "$target"; run_compose logs --tail "$log_lines" -f "${SERVICES[@]}" ;;
-  *)       log_error "Unknown command '${cmd}'."; show_help >&2; exit 1 ;;
-  esac
-}
-
-main "$@"
-EOF
-
-chmod +x "${SCRIPT_DIR}/sgtm"
-if [[ "$LOCAL_ONLY" == "true" ]]; then
-  note "--local-only: skipping ~/.local/bin/sgtm symlink."
-else
-  mkdir -p "${HOME}/.local/bin"
-  ln -sfn "${SCRIPT_DIR}/sgtm" "${HOME}/.local/bin/sgtm"
-fi
-
-cat > "${SCRIPT_DIR}/sync-nginx" <<'EOF'
-#!/usr/bin/env bash
-set -Eeuo pipefail
-
-readonly SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}")"
-readonly SCRIPT_NAME="$(basename "$SCRIPT_PATH")"
-readonly REPO_DIR="$(dirname "$SCRIPT_PATH")"
-readonly NGINX_SRC="${REPO_DIR}/nginx"
-readonly NGINX_DEST="/etc/nginx"
-
-DRY_RUN=false
-RELOAD=false
-INCLUDE_CORE=false
-
-log_info()    { printf "[INFO] %s\n" "$*"; }
-log_success() { printf "[OK] %s\n" "$*"; }
-log_warn()    { printf "[WARN] %s\n" "$*" >&2; }
-log_error()   { printf "[ERROR] %s\n" "$*" >&2; }
-
-sync_file() {
-  local -r src="$1" dest="$2"
-  if [[ -f "$dest" ]] && cmp -s "$src" "$dest"; then
-    log_info "Unchanged: ${dest}"
-    return 0
-  fi
-  [[ -f "$dest" ]] && diff -u "$dest" "$src" || true
-  if [[ "$DRY_RUN" == true ]]; then
-    log_warn "[dry-run] Would install ${src} -> ${dest}"
-  else
-    sudo install -m 0644 -o root -g root "$src" "$dest"
-    log_success "Installed ${dest}"
-  fi
-}
-
-main() {
-  while [[ $# -gt 0 ]]; do
-    case "$1" in
-    -n | --dry-run) DRY_RUN=true; shift ;;
-    -r | --reload)  RELOAD=true; shift ;;
-    -a | --all)     INCLUDE_CORE=true; shift ;;
-    -h | --help)    printf "Usage: %s [-n|--dry-run] [-r|--reload] [-a|--all]\n" "$SCRIPT_NAME"; exit 0 ;;
-    *) log_error "Unknown option: $1"; exit 1 ;;
-    esac
-  done
-
-  local file base
-  for file in "${NGINX_SRC}/sites-available"/*; do
-    [[ -f "$file" ]] || continue
-    base="$(basename "$file")"
-    sync_file "$file" "${NGINX_DEST}/sites-available/${base}"
-    if [[ "$DRY_RUN" == false ]]; then
-      sudo ln -sfn "${NGINX_DEST}/sites-available/${base}" "${NGINX_DEST}/sites-enabled/${base}"
-    fi
-  done
-
-  for file in "${NGINX_SRC}/conf.d"/*; do
-    [[ -f "$file" ]] || continue
-    base="$(basename "$file")"
-    sync_file "$file" "${NGINX_DEST}/conf.d/${base}"
-  done
-
-  if [[ "$INCLUDE_CORE" == true ]]; then
-    for base in nginx.conf proxy_params; do
-      [[ -f "${NGINX_SRC}/${base}" ]] && sync_file "${NGINX_SRC}/${base}" "${NGINX_DEST}/${base}"
-    done
-  fi
-
-  [[ "$DRY_RUN" == true ]] && exit 0
-  sudo nginx -t
-  [[ "$RELOAD" == true ]] && sudo systemctl reload nginx
-}
-
-main "$@"
-EOF
-chmod +x "${SCRIPT_DIR}/sync-nginx"
-
-mkdir -p "${SCRIPT_DIR}/nginx/sites-available"
-
-write_http_vhost() {
-  local vhost_domain="$1" upstream_port="$2"
-  cat > "${SCRIPT_DIR}/nginx/sites-available/${vhost_domain}" <<EOF
-server {
-  listen 80;
-  server_name ${vhost_domain};
-
-  location / {
-    proxy_pass http://127.0.0.1:${upstream_port};
-    proxy_http_version 1.1;
-    proxy_set_header Host \$host;
-    proxy_set_header X-Real-IP \$remote_addr;
-    proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
-    proxy_set_header X-Forwarded-Proto \$scheme;
-    proxy_set_header Connection "";
-    proxy_buffering off;
-    proxy_request_buffering off;
-  }
-}
-EOF
-}
-
-for (( i = 0; i < SGTM_COUNT; i++ )); do
-  eval "domain=\"\$SGTM_${i}_DOMAIN\""
-  eval "preview_domain=\"\$SGTM_${i}_PREVIEW_DOMAIN\""
-  local target_port=$((BASE_PORT + 2 * i))
-  local preview_port=$((BASE_PORT + 1 + 2 * i))
-  local tap_port=$((8100 + i))
-  local upstream="$target_port"
-  [[ "$ENABLE_LOGS_UI" == "true" ]] && upstream="$tap_port"
-
-  write_http_vhost "$domain" "$upstream"
-  [[ -n "$preview_domain" ]] && write_http_vhost "$preview_domain" "$preview_port"
-done
-if [[ "$ENABLE_LOGS_UI" == "true" ]]; then
-  write_http_vhost "$LOGS_DOMAIN" "$LOGS_UI_PORT"
-fi
-
-# Remove stock Ubuntu/Debian default site so conf.d/default-reject.conf does not collide on port 80.
-if [[ -e /etc/nginx/sites-enabled/default ]]; then
-  $SUDO rm -f /etc/nginx/sites-enabled/default
-fi
-
-"${SCRIPT_DIR}/sync-nginx" --reload
+generate_compose_clis_and_http_nginx
 mark_stage_done 6
 fi
 
-# ── Stage 7: Run Certbot & Apply Final HTTPS Nginx Configs ────────────────
+# ── Stage 7: Run Certbot & Upgrade Nginx to HTTPS ─────────────────────────
 if should_run_stage 7; then
 stage "Run Certbot & Upgrade Nginx to HTTPS"
 ask CERTBOT_EMAIL "Email address for Let's Encrypt / Certbot renewal notices:"
 write_env CERTBOT_EMAIL "$CERTBOT_EMAIL"
-
-local -a ALL_DOMAINS=()
-for (( i = 0; i < SGTM_COUNT; i++ )); do
-  eval "domain=\"\$SGTM_${i}_DOMAIN\""
-  eval "preview_domain=\"\$SGTM_${i}_PREVIEW_DOMAIN\""
-  ALL_DOMAINS+=("$domain")
-  [[ -n "$preview_domain" ]] && ALL_DOMAINS+=("$preview_domain")
-done
-[[ "$ENABLE_LOGS_UI" == "true" ]] && ALL_DOMAINS+=("$LOGS_DOMAIN")
-
-for d in "${ALL_DOMAINS[@]}"; do
-  if ! $SUDO certbot --nginx --non-interactive --agree-tos --email "$CERTBOT_EMAIL" -d "$d"; then
-    warn "Certbot failed for ${d} (check DNS/port 80 and re-run certbot later)."
-    SKIPPED+=("Run: sudo certbot --nginx -d ${d}")
-  fi
-done
-
-write_https_vhost() {
-  local vhost_domain="$1" upstream_port="$2" use_cf="$3" extra_tls="$4" extra_loc="$5"
-  local cert_dir="/etc/letsencrypt/live/${vhost_domain}"
-  if ! $SUDO test -f "${cert_dir}/fullchain.pem"; then
-    return 0
-  fi
-  local real_ip="\$remote_addr" fwd_for="\$proxy_add_x_forwarded_for"
-  if [[ "$use_cf" == "true" ]]; then
-    real_ip="\$http_cf_connecting_ip"
-    fwd_for="\$http_cf_connecting_ip"
-  fi
-  cat > "${SCRIPT_DIR}/nginx/sites-available/${vhost_domain}" <<EOF
-server {
-  server_name ${vhost_domain};
-  listen 443 ssl;
-  http2 on;
-
-  ssl_certificate ${cert_dir}/fullchain.pem;
-  ssl_certificate_key ${cert_dir}/privkey.pem;
-  include /etc/letsencrypt/options-ssl-nginx.conf;
-  ssl_dhparam /etc/letsencrypt/ssl-dhparams.pem;
-${extra_tls}
-  location / {
-    proxy_pass http://127.0.0.1:${upstream_port};
-    proxy_http_version 1.1;
-    proxy_set_header Host \$host;
-    proxy_set_header X-Real-IP ${real_ip};
-    proxy_set_header X-Forwarded-For ${fwd_for};
-    proxy_set_header X-Forwarded-Proto \$scheme;
-    proxy_set_header Connection "";
-    proxy_buffering off;
-    proxy_request_buffering off;
-${extra_loc}  }
-}
-
-server {
-  listen 80;
-  server_name ${vhost_domain};
-  return 301 https://\$host\$request_uri;
-}
-EOF
-}
-
-for (( i = 0; i < SGTM_COUNT; i++ )); do
-  eval "domain=\"\$SGTM_${i}_DOMAIN\""
-  eval "preview_domain=\"\$SGTM_${i}_PREVIEW_DOMAIN\""
-  eval "cf_proxied=\"\$SGTM_${i}_CF_PROXIED\""
-  local target_port=$((BASE_PORT + 2 * i))
-  local preview_port=$((BASE_PORT + 1 + 2 * i))
-  local tap_port=$((8100 + i))
-  local upstream="$target_port"
-  [[ "$ENABLE_LOGS_UI" == "true" ]] && upstream="$tap_port"
-
-  write_https_vhost "$domain" "$upstream" "$cf_proxied" "" ""
-  [[ -n "$preview_domain" ]] && write_https_vhost "$preview_domain" "$preview_port" "$cf_proxied" "" ""
-done
-
-if [[ "$ENABLE_LOGS_UI" == "true" ]]; then
-  local logs_tls="" logs_loc=$'    proxy_read_timeout 3600s;\n'
-  if [[ "$LOGS_AUTH_MODE" == "2" ]]; then
-    logs_loc+=$'    auth_basic "sGTM Logs";\n    auth_basic_user_file /etc/nginx/.htpasswd-sgtm-logs;\n'
-  else
-    logs_tls=$'\n  ssl_client_certificate /etc/ssl/cloudflare-origin-pull.pem;\n  ssl_verify_client on;\n'
-  fi
-  write_https_vhost "$LOGS_DOMAIN" "$LOGS_UI_PORT" "true" "$logs_tls" "$logs_loc"
+local pending=0
+run_ssl_pass "true" || pending=$?
+if (( pending > 0 )); then
+  warn "${pending} domain(s) deferred; you can run './bootstrap.sh --ssl' once DNS resolves."
 fi
-
-"${SCRIPT_DIR}/sync-nginx" --reload
 mark_stage_done 7
 fi
 
-# ── Stage 8: Systemd, UFW Firewall, & Start Containers ────────────────────
+# ── Stage 8: Systemd Services, UFW Firewall, & Start Containers ───────────
 if should_run_stage 8; then
 stage "Systemd Services, UFW Firewall, & Start Containers"
-$SUDO ufw allow OpenSSH >/dev/null || true
-$SUDO ufw allow 80/tcp >/dev/null || true
-$SUDO ufw allow 443/tcp >/dev/null || true
-if [[ "$ENABLE_LOGS_UI" == "true" ]]; then
-  for (( i = 0; i < SGTM_COUNT; i++ )); do
-    local mitm_port=$((8200 + i))
-    $SUDO ufw allow from 172.18.0.0/16 to 172.18.0.1 port "$mitm_port" proto tcp >/dev/null || true
-  done
-fi
-if $SUDO ufw status | grep -qi "inactive"; then
-  if confirm "UFW firewall is inactive. Enable UFW now?"; then
-    $SUDO ufw --force enable
-  fi
-fi
-
-# Start containers first so Docker creates the sgtm_default bridge gateway (172.18.0.1) before systemd checks it.
-"${SCRIPT_DIR}/sgtm" start
-
-if [[ "$ENABLE_LOGS_UI" == "true" ]]; then
-  local node_bin
-  node_bin="$(command -v node)"
-  $SUDO tee /etc/systemd/system/sgtm-logs-viewer.service >/dev/null <<EOF
-[Unit]
-Description=sGTM Logs Viewer and Tap/MITM Proxies
-After=network-online.target docker.service
-Wants=network-online.target
-Requires=docker.service
-
-[Service]
-Type=simple
-User=${APP_USER}
-WorkingDirectory=${SCRIPT_DIR}/logs-viewer
-Environment=LOGS_UI_PORT=${LOGS_UI_PORT}
-Environment=LOGS_ENABLE_PROXIES=1
-Environment=LOGS_PROXY_HOST=172.18.0.1
-Environment=LOGS_RETENTION_HOURS=${LOGS_RETENTION_HOURS}
-ExecStartPre=/bin/bash -c 'for i in \$(seq 1 30); do ip -o -4 addr show | grep -q "172\\.18\\.0\\.1/" && exit 0; sleep 1; done; exit 1'
-ExecStart=${node_bin} src/server.ts
-Restart=always
-RestartSec=3
-NoNewPrivileges=true
-
-[Install]
-WantedBy=multi-user.target
-EOF
-  $SUDO systemctl daemon-reload
-  $SUDO systemctl enable --now sgtm-logs-viewer
-  "${SCRIPT_DIR}/sgtm" restart
-fi
-
-"${SCRIPT_DIR}/sgtm" test || true
+setup_ufw_and_start "false"
 mark_stage_done 8
 fi
 
-# ── Stage 9: Cloudflare Cutover & Save instructions/ Guides ───────────────
+# ── Stage 9: Cloudflare Cutover & Save Guides ─────────────────────────────
 if should_run_stage 9; then
 stage "Cloudflare Cutover & Save Guides"
-if [[ "$CF_AUTO_DNS" == "true" && -n "${CF_API_TOKEN:-}" ]]; then
-  say "Switching proxied Cloudflare records to Proxied (orange cloud) and Full (strict)..."
-  for (( i = 0; i < SGTM_COUNT; i++ )); do
-    eval "domain=\"\$SGTM_${i}_DOMAIN\""
-    eval "preview_domain=\"\$SGTM_${i}_PREVIEW_DOMAIN\""
-    eval "cf_proxied=\"\$SGTM_${i}_CF_PROXIED\""
-    if [[ "$cf_proxied" == "true" ]]; then
-      cf_upsert_a_record "$domain" "$VPS_IP" "true" && step "Proxied: ${domain}" || SKIPPED+=("Enable Cloudflare proxy on ${domain}")
-      [[ -n "$preview_domain" ]] && { cf_upsert_a_record "$preview_domain" "$VPS_IP" "true" && step "Proxied: ${preview_domain}" || SKIPPED+=("Enable Cloudflare proxy on ${preview_domain}"); }
-      cf_set_ssl_strict "$domain" || SKIPPED+=("Set SSL/TLS Full (strict) on ${domain}")
-    fi
-  done
-  if [[ "$ENABLE_LOGS_UI" == "true" ]]; then
-    cf_upsert_a_record "$LOGS_DOMAIN" "$VPS_IP" "true" && step "Proxied: ${LOGS_DOMAIN}" || SKIPPED+=("Enable Cloudflare proxy on ${LOGS_DOMAIN}")
-    cf_set_ssl_strict "$LOGS_DOMAIN" || SKIPPED+=("Set SSL/TLS Full (strict) on ${LOGS_DOMAIN}")
-    if [[ "${LOGS_AUTH_MODE:-1}" == "1" ]]; then
-      cf_enable_origin_pulls "$LOGS_DOMAIN" && step "Enabled Authenticated Origin Pulls for ${LOGS_DOMAIN}" || SKIPPED+=("Enable Authenticated Origin Pulls for ${LOGS_DOMAIN}")
-    fi
-  fi
-fi
-
-local inst_dir="${SCRIPT_DIR}/instructions"
-mkdir -p "$inst_dir"
-
-{
-  printf '# Website GTM Snippets\n\n'
-  for (( i = 0; i < SGTM_COUNT; i++ )); do
-    eval "slug=\"\$SGTM_${i}_SLUG\""
-    eval "domain=\"\$SGTM_${i}_DOMAIN\""
-    eval "web_id=\"\$SGTM_${i}_WEB_ID\""
-    eval "tag_path=\"\$SGTM_${i}_TAG_PATH\""
-    local display_id="${web_id:-GTM-XXXXXXX}"
-    cat <<EOF
-## ${slug} (\`https://${domain}\`)
-
-### 1. Paste in \`<head>\` (as high as possible)
-\`\`\`html
-<script>(function(w,d,s,l,i){w[l]=w[l]||[];w[l].push({'gtm.start':
-new Date().getTime(),event:'gtm.js'});var f=d.getElementsByTagName(s)[0],
-j=d.createElement(s),dl=l!='dataLayer'?'&l='+l:'';j.async=true;j.src=
-'https://${domain}${tag_path}?id='+i+dl;f.parentNode.insertBefore(j,f);
-})(window,document,'script','dataLayer','${display_id}');</script>
-\`\`\`
-
-### 2. Paste immediately after \`<body>\`
-\`\`\`html
-<noscript><iframe src="https://${domain}/ns.html?id=${display_id}"
-height="0" width="0" style="display:none;visibility:hidden"></iframe></noscript>
-\`\`\`
-
-### 3. Web GTM Google Tag setting
-Set **\`server_container_url\`** (transport URL) to: \`https://${domain}\`
-
-EOF
-  done
-} > "${inst_dir}/gtm-website-snippets.md"
-
-{
-  printf '# Cloudflare Post-Install Cutover Guide (Client Handoff)\n\n'
-  printf 'Now that origin SSL certificates are installed on `%s`, please complete these steps in the [Cloudflare Dashboard](https://dash.cloudflare.com/) for each zone:\n\n' "$VPS_IP"
-
-  printf '## 1. Enable Cloudflare Proxy (Orange Cloud)\n\n'
-  printf 'Go to **DNS** -> **Records**, edit each record below, toggle **Proxy status** from **DNS only (grey)** to **Proxied (orange)**, and click **Save**:\n\n'
-  local has_proxied="false"
-  for (( i = 0; i < SGTM_COUNT; i++ )); do
-    eval "domain=\"\$SGTM_${i}_DOMAIN\""
-    eval "preview_domain=\"\$SGTM_${i}_PREVIEW_DOMAIN\""
-    eval "cf_proxied=\"\$SGTM_${i}_CF_PROXIED\""
-    if [[ "$cf_proxied" == "true" ]]; then
-      has_proxied="true"
-      printf -- '- `%s` -> `A` `%s` (**Proxied**)\n' "$domain" "$VPS_IP"
-      [[ -n "$preview_domain" ]] && printf -- '- `%s` -> `A` `%s` (**Proxied**)\n' "$preview_domain" "$VPS_IP"
-    fi
-  done
-  if [[ "$ENABLE_LOGS_UI" == "true" ]]; then
-    has_proxied="true"
-    printf -- '- `%s` -> `A` `%s` (**Proxied**)\n' "$LOGS_DOMAIN" "$VPS_IP"
-  fi
-  [[ "$has_proxied" == "false" ]] && printf '*(No domains were marked as Cloudflare-proxied.)*\n'
-
-  cat <<'EOF'
-
-## 2. Set SSL/TLS Encryption Mode to Full (strict)
-
-1. Select your domain in **Cloudflare Dashboard** -> **SSL/TLS** -> **Overview**.
-2. Click **Configure** (if automatic mode is active) and select **Full (strict)**.
-   - *Do NOT use **Flexible** (causes HTTPS redirect loops) or plain **Full** (skips origin certificate validation).*
-EOF
-
-  if [[ "$ENABLE_LOGS_UI" == "true" && "${LOGS_AUTH_MODE:-1}" == "1" ]]; then
-    cat <<EOF
-
-## 3. Enable Authenticated Origin Pulls (Protects \`${LOGS_DOMAIN}\` from Direct-IP Bypass)
-
-1. Go to **SSL/TLS** -> **Origin Server**.
-2. Locate **Authenticated Origin Pulls** and switch it to **On** (Global).
-   - *Nginx on the server enforces \`ssl_verify_client on;\` against Cloudflare's Origin Pull CA certificate, so direct requests to the VPS IP will be rejected with \`400\`.*
-
-## 4. Protect \`${LOGS_DOMAIN}\` with Cloudflare Zero Trust Access
-
-1. Open **Zero Trust** (\`https://one.dash.cloudflare.com/\`) -> **Access controls** -> **Applications**.
-2. Click **Create new application** -> **Self-hosted and private**.
-3. Under **Add public hostname**, enter \`${LOGS_DOMAIN}\`.
-4. Click **Create new policy**:
-   - **Policy name**: e.g. \`Allow Analysts\`
-   - **Action**: \`Allow\`
-   - **Rule type**: \`Include\` -> Selector: **Emails** (or **Emails ending in**) -> enter the authorized email addresses.
-5. Save and publish the application. Anyone visiting \`https://${LOGS_DOMAIN}\` will now be prompted to sign in via Cloudflare Access before reaching the logs UI.
-EOF
-  fi
-
-  cat <<'EOF'
-
-## 5. Verification
-
-- Visit `https://<tagging-domain>/healthy` -> should return `ok` (`200`).
-- If Logs Viewer + Authenticated Origin Pulls is enabled, visiting `https://<logs-domain>` should prompt for Cloudflare Access login, while direct `https://<VPS_IP>` requests should fail.
-EOF
-} > "${inst_dir}/cloudflare-setup.md"
-
-{
-  printf '# GTM Server Container Checklist\n\n'
-  for (( i = 0; i < SGTM_COUNT; i++ )); do
-    eval "slug=\"\$SGTM_${i}_SLUG\""
-    eval "domain=\"\$SGTM_${i}_DOMAIN\""
-    eval "preview_domain=\"\$SGTM_${i}_PREVIEW_DOMAIN\""
-    eval "cf_proxied=\"\$SGTM_${i}_CF_PROXIED\""
-    eval "web_id=\"\$SGTM_${i}_WEB_ID\""
-    eval "tag_path=\"\$SGTM_${i}_TAG_PATH\""
-    local display_web_id="${web_id:-GTM-XXXXXXX}"
-    printf '## %s (`sgtm-%s`)\n\n' "$slug" "$slug"
-    printf '### 1. Container Settings & Provisioning\n'
-    printf -- '1. In Google Tag Manager (`https://tagmanager.google.com/`), open your **Server** container -> **Admin -> Container Settings**.\n'
-    printf -- '2. Under **Set up your tagging server**, confirm **Manually provision tagging server** was used for `CONTAINER_CONFIG`.\n'
-    printf -- '3. Under **Server container URLs**, add `https://%s` and click **Save**.\n' "$domain"
-    if [[ -n "$preview_domain" ]]; then
-      printf -- '4. Preview server is already wired via `PREVIEW_SERVER_URL=https://%s` (do **not** add the preview URL to Server container URLs).\n' "$preview_domain"
-    fi
-    printf '\n### 2. Google Tag Manager: Web Container Client Setup\n'
-    printf -- '1. In the Server container workspace, go to **Clients -> New** (or edit the default **Google Tag Manager: Web Container** client).\n'
-    printf -- '2. **Allowed Container IDs**: Click **Add Container ID** and manually enter `%s`.\n' "$display_web_id"
-    printf -- '3. **Tag serving path**: Set to `%s` (must match the script URL in `instructions/gtm-website-snippets.md`).\n' "$tag_path"
-    printf -- '4. **Enable region-specific settings**: Leave **unchecked**.\n'
-    if [[ "$cf_proxied" == "true" ]]; then
-      printf -- '5. **Compress HTTP response**: **Deselect / uncheck** this option (Cloudflare is proxying `%s` and handles edge compression).\n' "$domain"
-    else
-      printf -- '5. **Compress HTTP response**: Leave enabled or disable as needed (not proxied through Cloudflare).\n'
-    fi
-    printf -- '6. Save the client, then click **Submit -> Publish** in GTM so the live container picks up these settings.\n\n'
-  done
-  printf '## Day-2 CLI Commands\n\n```bash\nsgtm status\nsgtm test\nsgtm update\nsgtm logs\n```\n'
-} > "${inst_dir}/gtm-server-container-checklist.md"
-
-if [[ "$INSTALL_AGENT_TOOLS" == "true" ]]; then
-  cat > "${inst_dir}/agent-automation.md" <<'EOF'
-# AI Agent Automation Prompt (Cloudflare + GTM MCPs)
-
-Paste this prompt into an AI agent session with `cloudflare-api` MCP, `google-tag-manager` MCP (`https://gtm-mcp.stape.ai/mcp`), and `cloudflare/skills` loaded:
-
-1. Use the `google-tag-manager` MCP to inspect our Server and Web GTM containers:
-   - Retrieve each Server container's `CONTAINER_CONFIG` string (for `.env` / `docker-compose.yml`).
-   - Retrieve each site's Web GTM container ID (`GTM-...`), custom Tag Serving Path (if configured), and verify Server container URLs point to `https://<tagging-domain>`.
-   - Regenerate or verify the HTML `<head>`/`<body>` snippets in `instructions/gtm-website-snippets.md`.
-2. Use the `cloudflare-api` MCP (following `.agents/skills/cloudflare-one/` and `.agents/skills/cloudflare/`) to:
-   - Verify DNS `A` records for all tagging/preview/logs domains are **Proxied** and zone SSL/TLS is **Full (strict)**.
-   - Verify **Authenticated Origin Pulls** is enabled on the Logs Viewer zone.
-   - Create/verify the Cloudflare Zero Trust **Access** self-hosted application (`Zero Trust -> Access controls -> Applications`) protecting the Logs Viewer domain.
-EOF
-fi
-
-cat "${inst_dir}/gtm-website-snippets.md"
-say "Saved all guides to ${inst_dir}/"
+write_instruction_guides
+cat "${SCRIPT_DIR}/instructions/gtm-website-snippets.md"
+say "Saved all guides to ${SCRIPT_DIR}/instructions/"
 open_url "https://dash.cloudflare.com/"
 pause "Press Enter to finish and see the summary..."
 mark_stage_done 9

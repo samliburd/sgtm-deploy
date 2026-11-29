@@ -6,7 +6,7 @@
 
 Unlike single-host hardcoded deployments, `sgtm-deploy` separates **reusable repository templates and code** from **host-specific generated state**:
 
-- **Interactive `/wizard` Bootstrap (`bootstrap.sh`)**: Walks an operator through 9 idempotent stages (persisting state to `.env`), optionally registers AI agent MCPs (`cloudflare-api`, `google-tag-manager`) and `cloudflare/skills`, optionally automates Cloudflare unproxied-to-proxied DNS + TLS cutover via API token, generates `docker-compose.yml`, `sgtm`, `sync-nginx`, Nginx vhosts, systemd units, and exports copy-pasteable guides into `instructions/`.
+- **Interactive & Unattended Bootstrap (`bootstrap.sh`)**: Supports both a drop-in JSON config (`sgtm-deploy.json` via `--apply` / `--config`) with background deferred SSL (`--ssl` + `sgtm-deploy-ssl.timer`) and a 9-stage interactive `/wizard` (persisting state to `.env` with `COMPLETED_STAGE` resume, `--fresh`, `--base-port`, and `--local-only`). Generates `docker-compose.yml`, `sgtm`, `sync-nginx`, Nginx vhosts, systemd units, and client-ready guides in `instructions/`.
 - **Config-Driven Traffic Observability (`logs-viewer/`)**: Generalized TypeScript + `node:sqlite` (`data/logs.db`) + Dart Sass web application that reads configured tagging servers dynamically from `logs-viewer/servers.json` (`GET /api/servers` and `/api/logs`), starts one loopback incoming tap and one Docker-bridge TLS MITM proxy per server, and streams decrypted hits to a responsive browser dashboard.
 
 ### Core Technologies & Tooling
@@ -80,8 +80,9 @@ graph TD
 
 | File | Purpose & Key Settings |
 | :--- | :--- |
-| [`.gitignore`](./.gitignore) | Excludes host-specific secrets and generated artifacts (`.env`, `docker-compose.yml`, `sgtm`, `sync-nginx`, `nginx/sites-available/`, `instructions/`, `logs-viewer/servers.json`, `logs-viewer/data/`, `logs-viewer/certs/`, `logs-viewer/node_modules/`). |
-| [`bootstrap.sh`](./bootstrap.sh) | Executable `/wizard` script containing the immutable `/wizard` UX library above the `# STAGES:` marker and `run_wizard()` (`TOTAL_STAGES=9`) below it. |
+| [`.gitignore`](./.gitignore) | Excludes host-specific secrets and generated artifacts (`.env`, `.mcp.json`, `.agents/`, `AGENTS.md`, `sgtm-deploy.json`, `bootstrap.log`, `docker-compose.yml`, `sgtm`, `sync-nginx`, `nginx/sites-available/`, `instructions/`, `logs-viewer/servers.json`, `logs-viewer/data/`, `logs-viewer/certs/`, `logs-viewer/node_modules/`). |
+| [`sgtm-deploy.example.json`](./sgtm-deploy.example.json) | Tracked template for unattended `--apply` provisioning (`certbotEmail`, `cloudflareApiToken`, `logsViewer`, `servers[]`). |
+| [`bootstrap.sh`](./bootstrap.sh) | Executable script containing the `/wizard` library above `# STAGES:`, plus unattended `--apply`, deferred `--ssl` / `sgtm-deploy-ssl.timer`, and interactive 9-stage mode. |
 | [`README.md`](./README.md) | Quick-start guide, 9-stage summary, port allocation formula, generated file list, and day-2 operational commands. |
 | [`nginx/conf.d/cloudflare.conf`](./nginx/conf.d/cloudflare.conf) | Trusted Cloudflare IPv4/IPv6 `set_real_ip_from` ranges and `real_ip_header CF-Connecting-IP`. |
 | [`nginx/conf.d/default-reject.conf`](./nginx/conf.d/default-reject.conf) | Port `80` (`return 444`) and port `443` (`ssl_reject_handshake on`) catch-all blocks dropping raw-IP/unknown-Host scans. |

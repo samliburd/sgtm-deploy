@@ -2,6 +2,8 @@
 AGENTS.md
 .env
 .mcp.json
+sgtm-deploy.json
+bootstrap.log
 docker-compose.yml
 sgtm
 sync-nginx
