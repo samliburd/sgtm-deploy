@@ -348,6 +348,13 @@ mark_stage_done() {
   write_env COMPLETED_STAGE "$1"
 }
 
+confirm_yes() {
+  local reply=""
+  printf '  %s? %s [Y/n] ' "$YELLOW" "$1"
+  read -r reply || true
+  [[ -z "$reply" || "$reply" =~ ^[Yy] ]]
+}
+
 if (( RESUME_STAGE == 0 )); then
   banner "sGTM Server-Side Deployment Wizard"
 fi
@@ -375,15 +382,15 @@ fi
 write_env VPS_IP "$VPS_IP"
 
 if confirm "Install/update Docker, Nginx, Certbot, OpenSSL, UFW, and utilities via apt?"; then
-  $SUDO apt-get update
-  $SUDO apt-get install -y ca-certificates curl gnupg lsb-release nginx certbot python3-certbot-nginx openssl ufw apache2-utils
+  $SUDO apt-get -o DPkg::Lock::Timeout=120 update
+  $SUDO apt-get -o DPkg::Lock::Timeout=120 install -y ca-certificates curl gnupg lsb-release nginx certbot python3-certbot-nginx openssl ufw apache2-utils
 
   if ! command -v docker >/dev/null 2>&1; then
-    $SUDO apt-get install -y docker.io || curl -fsSL https://get.docker.com | $SUDO sh
+    $SUDO apt-get -o DPkg::Lock::Timeout=120 install -y docker.io || curl -fsSL https://get.docker.com | $SUDO sh
   fi
 
   if ! docker compose version >/dev/null 2>&1 && ! $SUDO docker compose version >/dev/null 2>&1; then
-    $SUDO apt-get install -y docker-compose-plugin || $SUDO apt-get install -y docker-compose-v2 || curl -fsSL https://get.docker.com | $SUDO sh
+    $SUDO apt-get -o DPkg::Lock::Timeout=120 install -y docker-compose-plugin || $SUDO apt-get -o DPkg::Lock::Timeout=120 install -y docker-compose-v2 || curl -fsSL https://get.docker.com | $SUDO sh
   fi
 
   $SUDO systemctl enable --now docker
@@ -548,6 +555,10 @@ while true; do
     eval "preview_domain=\"\$SGTM_${idx}_PREVIEW_DOMAIN\""
     write_env "SGTM_${idx}_PREVIEW_DOMAIN" "$preview_domain"
 
+    step "In Google Tag Manager (https://tagmanager.google.com/), create/open a Server container:"
+    step "  1. Go to Admin -> Container Settings -> Set up your tagging server -> Manually provision tagging server."
+    step "  2. Copy the Base64 CONTAINER_CONFIG string."
+    step "  3. Under Server container URLs, add https://${domain} and click Save."
     ask_secret "SGTM_${idx}_CONFIG" "Paste Base64 CONTAINER_CONFIG for '${slug}':"
     eval "config=\"\$SGTM_${idx}_CONFIG\""
     if [[ -z "$config" ]]; then
@@ -556,7 +567,7 @@ while true; do
     fi
     write_env "SGTM_${idx}_CONFIG" "$config"
 
-    if confirm "Will ${domain} be proxied through Cloudflare (orange cloud)?"; then
+    if confirm_yes "Will ${domain} be proxied through Cloudflare (orange cloud)?"; then
       cf_proxied="true"
     else
       cf_proxied="false"
@@ -1094,6 +1105,11 @@ if [[ "$ENABLE_LOGS_UI" == "true" ]]; then
   write_http_vhost "$LOGS_DOMAIN" "$LOGS_UI_PORT"
 fi
 
+# Remove stock Ubuntu/Debian default site so conf.d/default-reject.conf does not collide on port 80.
+if [[ -e /etc/nginx/sites-enabled/default ]]; then
+  $SUDO rm -f /etc/nginx/sites-enabled/default
+fi
+
 "${SCRIPT_DIR}/sync-nginx" --reload
 mark_stage_done 6
 fi
@@ -1194,6 +1210,24 @@ fi
 # ── Stage 8: Systemd, UFW Firewall, & Start Containers ────────────────────
 if should_run_stage 8; then
 stage "Systemd Services, UFW Firewall, & Start Containers"
+$SUDO ufw allow OpenSSH >/dev/null || true
+$SUDO ufw allow 80/tcp >/dev/null || true
+$SUDO ufw allow 443/tcp >/dev/null || true
+if [[ "$ENABLE_LOGS_UI" == "true" ]]; then
+  for (( i = 0; i < SGTM_COUNT; i++ )); do
+    local mitm_port=$((8200 + i))
+    $SUDO ufw allow from 172.18.0.0/16 to 172.18.0.1 port "$mitm_port" proto tcp >/dev/null || true
+  done
+fi
+if $SUDO ufw status | grep -qi "inactive"; then
+  if confirm "UFW firewall is inactive. Enable UFW now?"; then
+    $SUDO ufw --force enable
+  fi
+fi
+
+# Start containers first so Docker creates the sgtm_default bridge gateway (172.18.0.1) before systemd checks it.
+"${SCRIPT_DIR}/sgtm" start
+
 if [[ "$ENABLE_LOGS_UI" == "true" ]]; then
   local node_bin
   node_bin="$(command -v node)"
@@ -1223,24 +1257,9 @@ WantedBy=multi-user.target
 EOF
   $SUDO systemctl daemon-reload
   $SUDO systemctl enable --now sgtm-logs-viewer
+  "${SCRIPT_DIR}/sgtm" restart
 fi
 
-$SUDO ufw allow OpenSSH >/dev/null || true
-$SUDO ufw allow 80/tcp >/dev/null || true
-$SUDO ufw allow 443/tcp >/dev/null || true
-if [[ "$ENABLE_LOGS_UI" == "true" ]]; then
-  for (( i = 0; i < SGTM_COUNT; i++ )); do
-    local mitm_port=$((8200 + i))
-    $SUDO ufw allow from 172.18.0.0/16 to 172.18.0.1 port "$mitm_port" proto tcp >/dev/null || true
-  done
-fi
-if $SUDO ufw status | grep -qi "inactive"; then
-  if confirm "UFW firewall is inactive. Enable UFW now?"; then
-    $SUDO ufw --force enable
-  fi
-fi
-
-"${SCRIPT_DIR}/sgtm" start
 "${SCRIPT_DIR}/sgtm" test || true
 mark_stage_done 8
 fi
@@ -1374,12 +1393,29 @@ EOF
     eval "slug=\"\$SGTM_${i}_SLUG\""
     eval "domain=\"\$SGTM_${i}_DOMAIN\""
     eval "preview_domain=\"\$SGTM_${i}_PREVIEW_DOMAIN\""
-    printf '## %s (`sgtm-%s`)\n' "$slug" "$slug"
-    printf -- '- In GTM Server Container -> **Admin -> Container Settings -> Server container URLs**, set: `https://%s`\n' "$domain"
+    eval "cf_proxied=\"\$SGTM_${i}_CF_PROXIED\""
+    eval "web_id=\"\$SGTM_${i}_WEB_ID\""
+    eval "tag_path=\"\$SGTM_${i}_TAG_PATH\""
+    local display_web_id="${web_id:-GTM-XXXXXXX}"
+    printf '## %s (`sgtm-%s`)\n\n' "$slug" "$slug"
+    printf '### 1. Container Settings & Provisioning\n'
+    printf -- '1. In Google Tag Manager (`https://tagmanager.google.com/`), open your **Server** container -> **Admin -> Container Settings**.\n'
+    printf -- '2. Under **Set up your tagging server**, confirm **Manually provision tagging server** was used for `CONTAINER_CONFIG`.\n'
+    printf -- '3. Under **Server container URLs**, add `https://%s` and click **Save**.\n' "$domain"
     if [[ -n "$preview_domain" ]]; then
-      printf -- '- Preview server is already wired via `PREVIEW_SERVER_URL=https://%s` (do NOT add preview URL to Server container URLs).\n' "$preview_domain"
+      printf -- '4. Preview server is already wired via `PREVIEW_SERVER_URL=https://%s` (do **not** add the preview URL to Server container URLs).\n' "$preview_domain"
     fi
-    printf '\n'
+    printf '\n### 2. Google Tag Manager: Web Container Client Setup\n'
+    printf -- '1. In the Server container workspace, go to **Clients -> New** (or edit the default **Google Tag Manager: Web Container** client).\n'
+    printf -- '2. **Allowed Container IDs**: Click **Add Container ID** and manually enter `%s`.\n' "$display_web_id"
+    printf -- '3. **Tag serving path**: Set to `%s` (must match the script URL in `instructions/gtm-website-snippets.md`).\n' "$tag_path"
+    printf -- '4. **Enable region-specific settings**: Leave **unchecked**.\n'
+    if [[ "$cf_proxied" == "true" ]]; then
+      printf -- '5. **Compress HTTP response**: **Deselect / uncheck** this option (Cloudflare is proxying `%s` and handles edge compression).\n' "$domain"
+    else
+      printf -- '5. **Compress HTTP response**: Leave enabled or disable as needed (not proxied through Cloudflare).\n'
+    fi
+    printf -- '6. Save the client, then click **Submit -> Publish** in GTM so the live container picks up these settings.\n\n'
   done
   printf '## Day-2 CLI Commands\n\n```bash\nsgtm status\nsgtm test\nsgtm update\nsgtm logs\n```\n'
 } > "${inst_dir}/gtm-server-container-checklist.md"
