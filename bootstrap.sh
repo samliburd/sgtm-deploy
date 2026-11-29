@@ -325,7 +325,7 @@ install_host_packages() {
 }
 
 ensure_swapfile() {
-  [[ -z "$(swapon --show 2>/dev/null || true)" ]] || return 0
+  ! grep -q '^/' /proc/swaps 2>/dev/null || return 0
   $SUDO fallocate -l 2G /swapfile || $SUDO dd if=/dev/zero of=/swapfile bs=1M count=2048 status=progress
   $SUDO chmod 600 /swapfile
   $SUDO mkswap /swapfile
@@ -708,10 +708,14 @@ EOF
 EOF
     if [[ -n "$preview_domain" ]]; then
       cat >> "${SCRIPT_DIR}/sgtm" <<EOF
-  printf "${slug} Preview Local (http://127.0.0.1:${preview_port}/gtm/debug): "
-  printf "HTTP %s\n" "\$(curl -s -o /dev/null -w "%{http_code}" -m 3 "http://127.0.0.1:${preview_port}/gtm/debug" || echo "000")"
-  printf "${slug} Preview Public (https://${preview_domain}/gtm/debug): "
-  printf "HTTP %s\n" "\$(curl -s -o /dev/null -w "%{http_code}" -m 5 "https://${preview_domain}/gtm/debug" || echo "000")"
+  printf "${slug} Preview Local (http://127.0.0.1:${preview_port}/healthy): "
+  if [[ "\$(curl -s -m 3 "http://127.0.0.1:${preview_port}/healthy" || true)" == "ok" ]]; then
+    printf "200 OK\n"
+  else
+    printf "FAILED\n"
+  fi
+  printf "${slug} Preview Public (https://${preview_domain}/healthy): "
+  printf "HTTP %s\n" "\$(curl -s -o /dev/null -w "%{http_code}" -m 5 "https://${preview_domain}/healthy" || echo "000")"
 EOF
     fi
   done
@@ -1043,6 +1047,18 @@ EOF
     $SUDO systemctl enable --now sgtm-logs-viewer
     "${SCRIPT_DIR}/sgtm" restart
   fi
+
+  say "Waiting for sGTM containers to become healthy..."
+  local wait_i target_port attempt
+  for (( wait_i = 0; wait_i < SGTM_COUNT; wait_i++ )); do
+    target_port=$((BASE_PORT + 2 * wait_i))
+    for (( attempt = 1; attempt <= 20; attempt++ )); do
+      if [[ "$(curl -s -m 2 "http://127.0.0.1:${target_port}/healthy" || true)" == "ok" ]]; then
+        break
+      fi
+      sleep 1
+    done
+  done
 
   "${SCRIPT_DIR}/sgtm" test || true
 }
@@ -1433,7 +1449,7 @@ if confirm "Install/update Docker, Nginx, Certbot, OpenSSL, UFW, and utilities v
   install_host_packages
 fi
 
-if [[ -z "$(swapon --show 2>/dev/null || true)" ]]; then
+if ! grep -q '^/' /proc/swaps 2>/dev/null; then
   if confirm "No swap detected. Create a 2 GB /swapfile to guard against OOM?"; then
     ensure_swapfile
   fi
@@ -1743,14 +1759,13 @@ fi
 if should_run_stage 9; then
 stage "Cloudflare Cutover & Save Guides"
 write_instruction_guides
-cat "${SCRIPT_DIR}/instructions/gtm-website-snippets.md"
-say "Saved all guides to ${SCRIPT_DIR}/instructions/"
 open_url "https://dash.cloudflare.com/"
-pause "Press Enter to finish and see the summary..."
 mark_stage_done 9
 fi
 
 finish
+say "Saved all guides to ${SCRIPT_DIR}/instructions/"
+cat "${SCRIPT_DIR}/instructions/gtm-website-snippets.md"
 }
 
 run_wizard "$@"; exit
