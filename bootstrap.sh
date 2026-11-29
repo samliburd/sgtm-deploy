@@ -495,7 +495,10 @@ write_env INSTALL_AGENT_TOOLS "$INSTALL_AGENT_TOOLS"
 
 if confirm "Automate Cloudflare DNS A records (unproxied before Certbot -> proxied + Full strict after)?"; then
   open_url "https://dash.cloudflare.com/profile/api-tokens"
-  step "Create a Cloudflare API token with: Zone:Zone:Read, Zone:DNS:Edit, Zone:SSL and Certificates:Edit."
+  step "Click Create Token -> Start from scratch (Custom)."
+  step "Under Zone policy -> Include: choose All zones (or your specific domains)."
+  step "Under Permissions, include: Zone Read, DNS Write, and SSL and Certificates Write."
+  step "Click Continue to summary -> Create Token, then copy the token (shown once)."
   ask_secret CF_API_TOKEN "Paste Cloudflare API token:"
   if [[ -n "${CF_API_TOKEN:-}" ]]; then
     CF_AUTO_DNS="true"
@@ -662,8 +665,28 @@ if [[ "$CF_AUTO_DNS" == "true" && -n "${CF_API_TOKEN:-}" ]]; then
   note "Waiting 5s for DNS propagation..."
   sleep 5
 else
-  say "Create DNS 'A' records pointing to ${VPS_IP} with Proxy status = DNS only (grey cloud) for now."
-  note "Keep grey cloud during initial Certbot HTTP-01 verification so Let's Encrypt can reach port 80 directly."
+  mkdir -p "${SCRIPT_DIR}/instructions"
+  local step1_doc="${SCRIPT_DIR}/instructions/cloudflare-step1-dns-handoff.md"
+  {
+    printf '# Client Cloudflare Handoff — Step 1: Initial DNS Setup (Before SSL Issuance)\n\n'
+    printf 'Please log in to the Cloudflare Dashboard (`https://dash.cloudflare.com/`), select your domain, and go to **DNS** -> **Records** -> **Add record**.\n\n'
+    printf 'Add the following **`A` records** with **Proxy status set to `DNS only` (grey cloud — NOT Proxied/orange cloud yet)** so Let'\''s Encrypt can issue the initial SSL certificates:\n\n'
+    printf '| Type | Name | IPv4 address | TTL | Proxy status |\n'
+    printf '| :--- | :--- | :--- | :--- | :--- |\n'
+    for (( i = 0; i < SGTM_COUNT; i++ )); do
+      eval "domain=\"\$SGTM_${i}_DOMAIN\""
+      eval "preview_domain=\"\$SGTM_${i}_PREVIEW_DOMAIN\""
+      printf '| `A` | `%s` | `%s` | `Auto` | **DNS only** (grey cloud) |\n' "$domain" "$VPS_IP"
+      [[ -n "$preview_domain" ]] && printf '| `A` | `%s` | `%s` | `Auto` | **DNS only** (grey cloud) |\n' "$preview_domain" "$VPS_IP"
+    done
+    if [[ "$ENABLE_LOGS_UI" == "true" ]]; then
+      printf '| `A` | `%s` | `%s` | `Auto` | **DNS only** (grey cloud) |\n' "$LOGS_DOMAIN" "$VPS_IP"
+    fi
+    printf '\n> **Important:** Do not turn on the orange cloud yet. Once the SSL certificates are issued, we will send Step 2 to switch them to Proxied and enable Full (strict) TLS.\n'
+  } > "$step1_doc"
+
+  say "Send instructions/cloudflare-step1-dns-handoff.md to your client (or add these DNS 'A' records yourself):"
+  note "Keep Proxy status = DNS only (grey cloud) during Certbot HTTP-01 verification so Let's Encrypt reaches port 80 directly."
   open_url "https://dash.cloudflare.com/"
 
   local i
@@ -1264,28 +1287,66 @@ EOF
 } > "${inst_dir}/gtm-website-snippets.md"
 
 {
-  printf '# Cloudflare Post-Install Checklist\n\n'
-  printf '1. **DNS -> Records**: Switch `A` records for proxied domains from **DNS only (grey cloud)** to **Proxied (orange cloud)**:\n'
+  printf '# Cloudflare Post-Install Cutover Guide (Client Handoff)\n\n'
+  printf 'Now that origin SSL certificates are installed on `%s`, please complete these steps in the [Cloudflare Dashboard](https://dash.cloudflare.com/) for each zone:\n\n' "$VPS_IP"
+
+  printf '## 1. Enable Cloudflare Proxy (Orange Cloud)\n\n'
+  printf 'Go to **DNS** -> **Records**, edit each record below, toggle **Proxy status** from **DNS only (grey)** to **Proxied (orange)**, and click **Save**:\n\n'
+  local has_proxied="false"
   for (( i = 0; i < SGTM_COUNT; i++ )); do
     eval "domain=\"\$SGTM_${i}_DOMAIN\""
     eval "preview_domain=\"\$SGTM_${i}_PREVIEW_DOMAIN\""
     eval "cf_proxied=\"\$SGTM_${i}_CF_PROXIED\""
     if [[ "$cf_proxied" == "true" ]]; then
-      printf '   - `%s`\n' "$domain"
-      [[ -n "$preview_domain" ]] && printf '   - `%s`\n' "$preview_domain"
+      has_proxied="true"
+      printf -- '- `%s` -> `A` `%s` (**Proxied**)\n' "$domain" "$VPS_IP"
+      [[ -n "$preview_domain" ]] && printf -- '- `%s` -> `A` `%s` (**Proxied**)\n' "$preview_domain" "$VPS_IP"
     fi
   done
-  [[ "$ENABLE_LOGS_UI" == "true" ]] && printf '   - `%s`\n' "$LOGS_DOMAIN"
-  printf '\n2. **SSL/TLS -> Overview**: Set encryption mode to **Full (strict)**.\n'
+  if [[ "$ENABLE_LOGS_UI" == "true" ]]; then
+    has_proxied="true"
+    printf -- '- `%s` -> `A` `%s` (**Proxied**)\n' "$LOGS_DOMAIN" "$VPS_IP"
+  fi
+  [[ "$has_proxied" == "false" ]] && printf '*(No domains were marked as Cloudflare-proxied.)*\n'
+
+  cat <<'EOF'
+
+## 2. Set SSL/TLS Encryption Mode to Full (strict)
+
+1. Select your domain in **Cloudflare Dashboard** -> **SSL/TLS** -> **Overview**.
+2. Click **Configure** (if automatic mode is active) and select **Full (strict)**.
+   - *Do NOT use **Flexible** (causes HTTPS redirect loops) or plain **Full** (skips origin certificate validation).*
+EOF
+
   if [[ "$ENABLE_LOGS_UI" == "true" && "${LOGS_AUTH_MODE:-1}" == "1" ]]; then
     cat <<EOF
-3. **SSL/TLS -> Origin Server**: Switch **Authenticated Origin Pulls** to **On** (required because \`${LOGS_DOMAIN}\` enforces \`ssl_verify_client on;\`).
-4. **Zero Trust -> Access controls -> Applications**:
-   - Click **Create new application** -> **Self-hosted and private**
-   - Click **Add public hostname** and enter \`${LOGS_DOMAIN}\`
-   - Click **Create new policy** (e.g. Allow -> Emails -> your email) and publish.
+
+## 3. Enable Authenticated Origin Pulls (Protects \`${LOGS_DOMAIN}\` from Direct-IP Bypass)
+
+1. Go to **SSL/TLS** -> **Origin Server**.
+2. Locate **Authenticated Origin Pulls** and switch it to **On** (Global).
+   - *Nginx on the server enforces \`ssl_verify_client on;\` against Cloudflare's Origin Pull CA certificate, so direct requests to the VPS IP will be rejected with \`400\`.*
+
+## 4. Protect \`${LOGS_DOMAIN}\` with Cloudflare Zero Trust Access
+
+1. Open **Zero Trust** (\`https://one.dash.cloudflare.com/\`) -> **Access controls** -> **Applications**.
+2. Click **Create new application** -> **Self-hosted and private**.
+3. Under **Add public hostname**, enter \`${LOGS_DOMAIN}\`.
+4. Click **Create new policy**:
+   - **Policy name**: e.g. \`Allow Analysts\`
+   - **Action**: \`Allow\`
+   - **Rule type**: \`Include\` -> Selector: **Emails** (or **Emails ending in**) -> enter the authorized email addresses.
+5. Save and publish the application. Anyone visiting \`https://${LOGS_DOMAIN}\` will now be prompted to sign in via Cloudflare Access before reaching the logs UI.
 EOF
   fi
+
+  cat <<'EOF'
+
+## 5. Verification
+
+- Visit `https://<tagging-domain>/healthy` -> should return `ok` (`200`).
+- If Logs Viewer + Authenticated Origin Pulls is enabled, visiting `https://<logs-domain>` should prompt for Cloudflare Access login, while direct `https://<VPS_IP>` requests should fail.
+EOF
 } > "${inst_dir}/cloudflare-setup.md"
 
 {
