@@ -289,6 +289,10 @@ while [[ $# -gt 0 ]]; do
 done
 
 # ── Shared Helpers ────────────────────────────────────────────────────────
+mark_stage_done() {
+  write_env COMPLETED_STAGE "$1"
+}
+
 ensure_node24() {
   local node_major=0
   if command -v node >/dev/null 2>&1; then
@@ -1406,10 +1410,6 @@ should_run_stage() {
     return 1
   fi
   return 0
-}
-
-mark_stage_done() {
-  write_env COMPLETED_STAGE "$1"
 }
 
 confirm_yes() {
