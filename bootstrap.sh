@@ -425,20 +425,26 @@ if confirm "Install Cloudflare skills (npx skills add cloudflare/skills) and reg
   if [[ -z "$detected_tool" ]]; then
     warn "No agentic coding CLI (agy, claude, codex, opencode) found in PATH."
     say "Choose how to proceed:"
-    step "1) Install Claude Code now (npm install -g @anthropic-ai/claude-code)"
-    step "2) Exit now so you can install Antigravity CLI (agy) or another tool, then re-run ./bootstrap.sh to resume here"
-    step "3) Continue anyway (write ~/.gemini/config/mcp_config.json and .agents/skills/ only)"
+    step "1) Install Antigravity CLI (agy) now (curl -fsSL https://antigravity.google/cli/install.sh | bash)"
+    step "2) Install Claude Code now (npm install -g @anthropic-ai/claude-code)"
+    step "3) Exit now so you can install another agentic tool, then re-run ./bootstrap.sh to resume here"
+    step "4) Continue anyway (write ~/.gemini/config/mcp_config.json and .agents/skills/ only)"
     local agent_choice=""
-    ask agent_choice "Select option [1-3] (default: 2):"
-    agent_choice="${agent_choice:-2}"
+    ask agent_choice "Select option [1-4] (default: 1):"
+    agent_choice="${agent_choice:-1}"
     case "$agent_choice" in
     1)
+      curl -fsSL https://antigravity.google/cli/install.sh | bash
+      export PATH="${HOME}/.local/bin:${PATH}"
+      detected_tool="agy"
+      ;;
+    2)
       ensure_node24
       $SUDO npm install -g @anthropic-ai/claude-code
       detected_tool="claude"
       ;;
-    2)
-      say "Exiting cleanly. Install Antigravity CLI (agy) or your agentic tool, then run './bootstrap.sh' to resume at Stage 2."
+    3)
+      say "Exiting cleanly. Install your agentic tool, then run './bootstrap.sh' to resume at Stage 2."
       exit 0
       ;;
     *)
