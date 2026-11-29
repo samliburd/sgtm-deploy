@@ -286,21 +286,35 @@ cf_enable_origin_pulls() {
   cf_api PUT "/zones/${zone_id}/origin_tls_client_auth/settings" '{"enabled":true}' >/dev/null
 }
 
-local FRESH_RUN="false"
+local FRESH_RUN="false" CLI_BASE_PORT="" CLI_LOCAL_ONLY=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
   -f | --fresh | --restart)
     FRESH_RUN="true"
     shift
     ;;
+  --base-port)
+    if [[ $# -lt 2 || ! "$2" =~ ^[0-9]+$ ]]; then
+      warn "Option '--base-port' requires an integer port (e.g. 8300)."
+      exit 1
+    fi
+    CLI_BASE_PORT="$2"
+    shift 2
+    ;;
+  --local-only)
+    CLI_LOCAL_ONLY="true"
+    shift
+    ;;
   -h | --help)
-    printf 'Usage: %s [--fresh|--restart] [-h|--help]\n' "$0"
+    printf 'Usage: %s [--fresh|--restart] [--base-port <PORT>] [--local-only] [-h|--help]\n' "$0"
     printf '  -f, --fresh, --restart   Ignore saved progress and start at Stage 1\n'
+    printf '  --base-port <PORT>       Starting host port for containers (default: 8080)\n'
+    printf '  --local-only             Keep COMPOSE_FILE & sgtm CLI local (do not overwrite /opt/sgtm or ~/.local/bin/sgtm)\n'
     exit 0
     ;;
   *)
     warn "Unknown option: $1"
-    printf 'Usage: %s [--fresh|--restart] [-h|--help]\n' "$0" >&2
+    printf 'Usage: %s [--fresh|--restart] [--base-port <PORT>] [--local-only] [-h|--help]\n' "$0" >&2
     exit 1
     ;;
   esac
@@ -334,6 +348,11 @@ if [[ -f "$ENV_FILE" ]]; then
   source "$ENV_FILE"
   set +a
 fi
+
+local BASE_PORT="${CLI_BASE_PORT:-${SGTM_BASE_PORT:-8080}}"
+local LOCAL_ONLY="${CLI_LOCAL_ONLY:-${SGTM_LOCAL_ONLY:-false}}"
+[[ -n "$CLI_BASE_PORT" ]] && write_env SGTM_BASE_PORT "$BASE_PORT"
+[[ -n "$CLI_LOCAL_ONLY" ]] && write_env SGTM_LOCAL_ONLY "$LOCAL_ONLY"
 
 should_run_stage() {
   local n="$1"
@@ -659,7 +678,7 @@ if confirm "Install the sGTM Logs Viewer UI and tap/MITM capture proxies?"; then
     for (( i = 0; i < SGTM_COUNT; i++ )); do
       eval "slug=\"\$SGTM_${i}_SLUG\""
       eval "domain=\"\$SGTM_${i}_DOMAIN\""
-      local target_port=$((8080 + 2 * i))
+      local target_port=$((BASE_PORT + 2 * i))
       local tap_port=$((8100 + i))
       local mitm_port=$((8200 + i))
       local comma=","
@@ -746,8 +765,8 @@ local compose_file="${SCRIPT_DIR}/docker-compose.yml"
     eval "slug=\"\$SGTM_${i}_SLUG\""
     eval "preview_domain=\"\$SGTM_${i}_PREVIEW_DOMAIN\""
     eval "config=\"\$SGTM_${i}_CONFIG\""
-    local target_port=$((8080 + 2 * i))
-    local preview_port=$((8081 + 2 * i))
+    local target_port=$((BASE_PORT + 2 * i))
+    local preview_port=$((BASE_PORT + 1 + 2 * i))
     local mitm_port=$((8200 + i))
 
     if [[ -n "$preview_domain" ]]; then
@@ -823,8 +842,14 @@ EOF
   done
 } > "$compose_file"
 
-$SUDO mkdir -p /opt/sgtm
-$SUDO ln -sfn "$compose_file" /opt/sgtm/docker-compose.yml
+local sgtm_compose_path="/opt/sgtm/docker-compose.yml"
+if [[ "$LOCAL_ONLY" == "true" ]]; then
+  sgtm_compose_path="$compose_file"
+  note "--local-only: skipping /opt/sgtm/docker-compose.yml symlink."
+else
+  $SUDO mkdir -p /opt/sgtm
+  $SUDO ln -sfn "$compose_file" /opt/sgtm/docker-compose.yml
+fi
 
 local all_services=""
 for (( i = 0; i < SGTM_COUNT; i++ )); do
@@ -840,7 +865,7 @@ set -Eeuo pipefail
 
 readonly SCRIPT_NAME="\$(basename "\${BASH_SOURCE[0]}")"
 readonly SCRIPT_VERSION="2.0.0"
-readonly COMPOSE_FILE="/opt/sgtm/docker-compose.yml"
+readonly COMPOSE_FILE="${sgtm_compose_path}"
 
 log_info()    { printf "[INFO] %s\n" "\$*"; }
 log_success() { printf "[OK] %s\n" "\$*"; }
@@ -920,8 +945,8 @@ for (( i = 0; i < SGTM_COUNT; i++ )); do
   eval "slug=\"\$SGTM_${i}_SLUG\""
   eval "domain=\"\$SGTM_${i}_DOMAIN\""
   eval "preview_domain=\"\$SGTM_${i}_PREVIEW_DOMAIN\""
-  local target_port=$((8080 + 2 * i))
-  local preview_port=$((8081 + 2 * i))
+  local target_port=$((BASE_PORT + 2 * i))
+  local preview_port=$((BASE_PORT + 1 + 2 * i))
   cat >> "${SCRIPT_DIR}/sgtm" <<EOF
   printf "${slug} Local (http://127.0.0.1:${target_port}/healthy): "
   if [[ "\$(curl -s -m 3 "http://127.0.0.1:${target_port}/healthy" || true)" == "ok" ]]; then
@@ -986,8 +1011,12 @@ main "$@"
 EOF
 
 chmod +x "${SCRIPT_DIR}/sgtm"
-mkdir -p "${HOME}/.local/bin"
-ln -sfn "${SCRIPT_DIR}/sgtm" "${HOME}/.local/bin/sgtm"
+if [[ "$LOCAL_ONLY" == "true" ]]; then
+  note "--local-only: skipping ~/.local/bin/sgtm symlink."
+else
+  mkdir -p "${HOME}/.local/bin"
+  ln -sfn "${SCRIPT_DIR}/sgtm" "${HOME}/.local/bin/sgtm"
+fi
 
 cat > "${SCRIPT_DIR}/sync-nginx" <<'EOF'
 #!/usr/bin/env bash
@@ -1092,8 +1121,8 @@ EOF
 for (( i = 0; i < SGTM_COUNT; i++ )); do
   eval "domain=\"\$SGTM_${i}_DOMAIN\""
   eval "preview_domain=\"\$SGTM_${i}_PREVIEW_DOMAIN\""
-  local target_port=$((8080 + 2 * i))
-  local preview_port=$((8081 + 2 * i))
+  local target_port=$((BASE_PORT + 2 * i))
+  local preview_port=$((BASE_PORT + 1 + 2 * i))
   local tap_port=$((8100 + i))
   local upstream="$target_port"
   [[ "$ENABLE_LOGS_UI" == "true" ]] && upstream="$tap_port"
@@ -1183,8 +1212,8 @@ for (( i = 0; i < SGTM_COUNT; i++ )); do
   eval "domain=\"\$SGTM_${i}_DOMAIN\""
   eval "preview_domain=\"\$SGTM_${i}_PREVIEW_DOMAIN\""
   eval "cf_proxied=\"\$SGTM_${i}_CF_PROXIED\""
-  local target_port=$((8080 + 2 * i))
-  local preview_port=$((8081 + 2 * i))
+  local target_port=$((BASE_PORT + 2 * i))
+  local preview_port=$((BASE_PORT + 1 + 2 * i))
   local tap_port=$((8100 + i))
   local upstream="$target_port"
   [[ "$ENABLE_LOGS_UI" == "true" ]] && upstream="$tap_port"
