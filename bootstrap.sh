@@ -1065,6 +1065,45 @@ EOF
   done
 
   "${SCRIPT_DIR}/sgtm" test || true
+
+  if [[ "${LOCAL_ONLY:-false}" != "true" ]]; then
+    install_sgtm_update_timer
+  fi
+}
+
+install_sgtm_update_timer() {
+  $SUDO tee /etc/systemd/system/sgtm-update.service >/dev/null <<EOF
+[Unit]
+Description=Pull latest sGTM stable image and recreate updated containers
+After=network-online.target docker.service
+Wants=network-online.target
+Requires=docker.service
+
+[Service]
+Type=oneshot
+User=${APP_USER}
+Group=docker
+WorkingDirectory=${SCRIPT_DIR}
+ExecStart=${SCRIPT_DIR}/sgtm update
+NoNewPrivileges=true
+EOF
+
+  $SUDO tee /etc/systemd/system/sgtm-update.timer >/dev/null <<'EOF'
+[Unit]
+Description=Weekly sGTM container image update
+
+[Timer]
+OnCalendar=Sun *-*-* 03:30:00
+RandomizedDelaySec=30m
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+
+  $SUDO systemctl daemon-reload
+  $SUDO systemctl enable --now sgtm-update.timer
+  say "Installed weekly sGTM image update timer (sgtm-update.timer)."
 }
 
 write_instruction_guides() {
