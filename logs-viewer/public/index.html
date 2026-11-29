@@ -1,0 +1,161 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>sGTM Request Logs</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark" aria-hidden="true">
+        <svg viewBox="0 -960 960 960" width="20" height="20" fill="currentColor">
+          <path d="M240-80q-50 0-85-35t-35-85v-120h120v-560l60 60 60-60 60 60 60-60 60 60 60-60 60 60 60-60 60 60 60-60v680q0 50-35 85t-85 35H240Zm480-80q17 0 28.5-11.5T760-200v-560H320v440h360v120q0 17 11.5 28.5T720-160ZM360-600v-80h240v80H360Zm0 120v-80h240v80H360Zm320-120q-17 0-28.5-11.5T640-640q0-17 11.5-28.5T680-680q17 0 28.5 11.5T720-640q0 17-11.5 28.5T680-600Zm0 120q-17 0-28.5-11.5T640-520q0-17 11.5-28.5T680-560q17 0 28.5 11.5T720-520q0 17-11.5 28.5T680-480ZM240-160h360v-80H200v40q0 17 11.5 28.5T240-160Zm-40 0v-80 80Z"/>
+        </svg>
+        <span class="dot" id="liveDot"></span>
+      </div>
+      <div>
+        <h1>sGTM Request Logs</h1>
+        <p class="subtitle" id="serverSubtitle">Active tagging servers</p>
+      </div>
+    </div>
+    <div class="actions">
+      <button id="pendingPill" class="btn accent hidden" type="button"></button>
+      <button id="pauseBtn" class="btn secondary" type="button">Pause Live</button>
+      <div class="export-group">
+        <select id="exportFormat" aria-label="Export format">
+          <option value="json">JSON (.json)</option>
+          <option value="csv">CSV (.csv)</option>
+          <option value="txt">Plain Text (.txt)</option>
+          <option value="md">Markdown — LLM (.md)</option>
+          <option value="jsonl">JSONL — LLM (.jsonl)</option>
+        </select>
+        <button id="exportBtn" class="btn secondary" type="button">Export</button>
+      </div>
+      <button id="showAllBtn" class="btn secondary hidden" type="button">Show All History</button>
+      <button id="clearBtn" class="btn secondary" type="button" title="Clears the current view without deleting any database logs">Clear View</button>
+    </div>
+  </header>
+
+  <div id="resourceWarning" class="warning-banner hidden" role="alert"></div>
+
+  <section class="stats" id="statsBar">
+    <div class="stat"><span class="label">Total</span><strong id="statTotal">0</strong></div>
+    <div class="stat"><span class="label">Incoming</span><strong id="statIn">0</strong></div>
+    <div class="stat"><span class="label">Outgoing</span><strong id="statOut">0</strong></div>
+    <div class="stat"><span class="label">Errors (4xx/5xx)</span><strong id="statErr">0</strong></div>
+    <div class="stat"><span class="label">DB / RAM</span><strong id="statResources" class="mono">-</strong></div>
+  </section>
+
+  <section class="controls" id="controlsBar">
+    <div class="controls-drawer" id="controlsDrawer">
+      <div class="filter-group">
+        <label for="serverFilter">Server</label>
+        <select id="serverFilter">
+          <option value="all">All active servers</option>
+        </select>
+      </div>
+
+      <div class="filter-group">
+        <label for="directionFilter">Direction</label>
+        <select id="directionFilter">
+          <option value="all">Incoming &amp; Outgoing</option>
+          <option value="incoming">Incoming</option>
+          <option value="outgoing">Outgoing</option>
+        </select>
+      </div>
+
+      <div class="filter-group">
+        <label for="statusFilter">Status</label>
+        <select id="statusFilter">
+          <option value="all">All statuses</option>
+          <option value="2xx">2xx Success</option>
+          <option value="4xx">4xx Client Error</option>
+          <option value="5xx">5xx Server Error</option>
+        </select>
+      </div>
+
+      <div class="filter-group">
+        <label for="rangeFilter">Time Range</label>
+        <select id="rangeFilter">
+          <option value="all">All time</option>
+          <option value="15m">Last 15m</option>
+          <option value="1h">Last 1h</option>
+          <option value="24h">Last 24h</option>
+        </select>
+      </div>
+    </div>
+
+    <div class="controls-search-row">
+      <div class="filter-group grow">
+        <label for="searchInput">Search (Press /)</label>
+        <input id="searchInput" type="search" placeholder="Filter URL, event name, payload, or error..." />
+      </div>
+      <button id="filtersToggleBtn" class="btn secondary filters-toggle" type="button" aria-expanded="false" aria-controls="controlsDrawer">Filters</button>
+    </div>
+
+    <div class="controls-drawer controls-toggles">
+      <label class="toggle-check" title="Hide internal googletagmanager.com/sgtm/a beacons and server.js config polls">
+        <input id="hideInternals" type="checkbox" />
+        <span>Hide GTM internals</span>
+      </label>
+
+      <button id="hideOtherBtn" class="btn secondary toggle-btn" aria-pressed="false" type="button" title="Hide entries classified as Other">Hide Other</button>
+    </div>
+  </section>
+
+  <nav class="platform-pills" id="platformPills" aria-label="Platform filters">
+    <button class="pill active" data-platform="all" data-label="All Platforms" type="button">All Platforms</button>
+    <button class="pill" data-platform="ga4" data-label="GA4" type="button">GA4</button>
+    <button class="pill" data-platform="google-ads" data-label="Google Ads" type="button">Google Ads</button>
+    <button class="pill" data-platform="meta-capi" data-label="Meta CAPI" type="button">Meta CAPI</button>
+    <button class="pill" data-platform="tiktok-capi" data-label="TikTok CAPI" type="button">TikTok CAPI</button>
+    <button class="pill" data-platform="snapchat-capi" data-label="Snapchat CAPI" type="button">Snapchat CAPI</button>
+    <button class="pill" data-platform="pinterest-capi" data-label="Pinterest CAPI" type="button">Pinterest CAPI</button>
+    <button class="pill" data-platform="linkedin-capi" data-label="LinkedIn CAPI" type="button">LinkedIn CAPI</button>
+    <button class="pill" data-platform="other" data-label="Other" type="button">Other</button>
+  </nav>
+
+  <main class="workspace">
+    <div class="table-wrap" id="tableWrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Time</th>
+            <th>Server</th>
+            <th>Dir</th>
+            <th>Platform</th>
+            <th>Method</th>
+            <th>Status</th>
+            <th>Event</th>
+            <th>Target / Path</th>
+            <th>Latency</th>
+          </tr>
+        </thead>
+        <tbody id="logsBody"></tbody>
+      </table>
+      <div id="emptyState" class="empty hidden">
+        No logs matching the current filters. Route traffic through the capture proxies or click <strong>Show All History</strong> if your view was cleared.
+      </div>
+      <div id="loadMoreWrap" class="load-more hidden">
+        <button id="loadMoreBtn" class="btn secondary" type="button">Load More</button>
+      </div>
+    </div>
+
+    <aside class="inspector hidden" id="inspector">
+      <div class="inspector-head">
+        <h2>Request Inspector</h2>
+        <div class="inspector-actions">
+          <button id="copyCurlBtn" class="btn secondary small" type="button">Copy as cURL</button>
+          <button id="closeInspector" class="btn secondary small" type="button" title="Close (Esc)">Close</button>
+        </div>
+      </div>
+      <div id="inspectorBody" class="inspector-body"></div>
+    </aside>
+  </main>
+
+  <script type="module" src="/dist/client/app.js"></script>
+</body>
+</html>

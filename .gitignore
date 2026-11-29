@@ -1,0 +1,10 @@
+.env
+docker-compose.yml
+sgtm
+sync-nginx
+nginx/sites-available/
+instructions/
+logs-viewer/servers.json
+logs-viewer/data/
+logs-viewer/certs/
+logs-viewer/node_modules/

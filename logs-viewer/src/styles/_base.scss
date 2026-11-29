@@ -1,0 +1,73 @@
+@use 'tokens' as *;
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  font-family: $font-sans;
+  background: var(--bg);
+  color: var(--text);
+  font-size: 14px;
+  display: flex;
+  flex-direction: column;
+  min-height: 100vh;
+
+  @media (min-width: #{$bp-tablet + 1px}) {
+    height: 100vh;
+    overflow: hidden;
+  }
+
+  @media (max-width: $bp-mobile) {
+    &:has(.inspector:not(.hidden)) {
+      overflow: hidden;
+    }
+  }
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.topbar,
+.stats,
+.controls,
+.platform-pills,
+.workspace {
+  padding: $pad-y $pad-x;
+}
+
+.mono {
+  font-family: $font-mono;
+  font-size: 12px;
+}
+
+.truncate {
+  max-width: 320px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+
+  @media (max-width: $bp-mobile) {
+    max-width: 170px;
+  }
+}
+
+.warning-banner {
+  margin: $pad-y $pad-x 0;
+  padding: 10px 14px;
+  border-radius: $radius-sm;
+  border: 1px solid var(--warn);
+  background: rgba(210, 153, 34, 0.14);
+  color: #f0c674;
+  font-size: 13px;
+
+  @media (max-width: $bp-mobile) {
+    margin: $pad-y-mobile $pad-x-mobile 0;
+  }
+}
+
+.hidden {
+  display: none !important;
+}

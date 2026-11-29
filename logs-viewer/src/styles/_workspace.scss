@@ -1,0 +1,132 @@
+@use 'tokens' as *;
+
+.workspace {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 16px;
+  padding-top: 0;
+  flex: 1;
+  min-height: 0;
+
+  @media (max-width: $bp-mobile) {
+    padding: 0 $pad-x-mobile $pad-y-mobile;
+    gap: 10px;
+  }
+
+  &.has-inspector {
+    grid-template-columns: 1.5fr 1fr;
+
+    @media (max-width: $bp-tablet) {
+      grid-template-columns: 1fr;
+    }
+  }
+}
+
+.table-wrap {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: $radius-md;
+  overflow: auto;
+  height: 100%;
+
+  @media (max-width: $bp-tablet) {
+    max-height: 60vh;
+  }
+
+  @media (max-width: $bp-mobile) {
+    min-height: 360px;
+    max-height: calc(100vh - 220px);
+    max-height: calc(100dvh - 220px);
+  }
+}
+
+table {
+  width: 100%;
+  border-collapse: collapse;
+
+  th,
+  td {
+    text-align: left;
+    padding: 8px 10px;
+    border-bottom: 1px solid var(--border);
+    white-space: nowrap;
+
+    @media (max-width: $bp-mobile) {
+      padding: 10px 8px;
+    }
+  }
+
+  th {
+    position: sticky;
+    top: 0;
+    background: var(--panel-elevated);
+    font-size: 12px;
+    color: var(--muted);
+    z-index: 1;
+  }
+
+  tbody tr {
+    cursor: pointer;
+
+    &:hover {
+      background: rgba(88, 166, 255, 0.08);
+    }
+
+    &.correlated {
+      background: rgba(210, 168, 255, 0.09);
+    }
+
+    &.selected {
+      background: rgba(88, 166, 255, 0.18);
+    }
+  }
+}
+
+.badge {
+  display: inline-block;
+  padding: 2px 7px;
+  border-radius: $radius-pill;
+  font-size: 11px;
+  border: 1px solid var(--border);
+}
+
+.dir-incoming {
+  color: #79c0ff;
+  border-color: #1f6feb;
+}
+
+.dir-outgoing {
+  color: #d2a8ff;
+  border-color: #8957e5;
+}
+
+.status-ok {
+  color: var(--ok);
+}
+
+.status-warn {
+  color: var(--warn);
+}
+
+.status-err {
+  color: var(--err);
+}
+
+.empty {
+  padding: 32px;
+  text-align: center;
+  color: var(--muted);
+}
+
+.load-more {
+  padding: 12px;
+  text-align: center;
+  border-top: 1px solid var(--border);
+
+  @media (max-width: $bp-mobile) {
+    .btn {
+      width: 100%;
+      min-height: 40px;
+    }
+  }
+}
