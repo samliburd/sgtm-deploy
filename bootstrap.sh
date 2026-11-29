@@ -286,9 +286,74 @@ cf_enable_origin_pulls() {
   cf_api PUT "/zones/${zone_id}/origin_tls_client_auth/settings" '{"enabled":true}' >/dev/null
 }
 
-banner "sGTM Server-Side Deployment Wizard"
+local FRESH_RUN="false"
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+  -f | --fresh | --restart)
+    FRESH_RUN="true"
+    shift
+    ;;
+  -h | --help)
+    printf 'Usage: %s [--fresh|--restart] [-h|--help]\n' "$0"
+    printf '  -f, --fresh, --restart   Ignore saved progress and start at Stage 1\n'
+    exit 0
+    ;;
+  *)
+    warn "Unknown option: $1"
+    printf 'Usage: %s [--fresh|--restart] [-h|--help]\n' "$0" >&2
+    exit 1
+    ;;
+  esac
+done
+
+local RESUME_STAGE=0
+if [[ "$FRESH_RUN" == "true" ]]; then
+  write_env COMPLETED_STAGE "0"
+else
+  RESUME_STAGE="$(_existing COMPLETED_STAGE || echo 0)"
+  [[ "$RESUME_STAGE" =~ ^[0-9]+$ ]] || RESUME_STAGE=0
+  if (( RESUME_STAGE > 0 && RESUME_STAGE < TOTAL_STAGES )); then
+    say "Previous run completed Stage ${RESUME_STAGE}/${TOTAL_STAGES}."
+    if ! confirm "Resume from Stage $((RESUME_STAGE + 1))/${TOTAL_STAGES}? (No = start over from Stage 1)"; then
+      RESUME_STAGE=0
+      write_env COMPLETED_STAGE "0"
+    fi
+  elif (( RESUME_STAGE >= TOTAL_STAGES )); then
+    if confirm "Previous run completed all ${TOTAL_STAGES} stages. Start over from Stage 1?"; then
+      RESUME_STAGE=0
+      write_env COMPLETED_STAGE "0"
+    else
+      exit 0
+    fi
+  fi
+fi
+
+if [[ -f "$ENV_FILE" ]]; then
+  set -a
+  # shellcheck disable=SC1090
+  source "$ENV_FILE"
+  set +a
+fi
+
+should_run_stage() {
+  local n="$1"
+  if (( n <= RESUME_STAGE )); then
+    _STAGE_INDEX="$n"
+    return 1
+  fi
+  return 0
+}
+
+mark_stage_done() {
+  write_env COMPLETED_STAGE "$1"
+}
+
+if (( RESUME_STAGE == 0 )); then
+  banner "sGTM Server-Side Deployment Wizard"
+fi
 
 # ── Stage 1: Preflight & Host Dependencies ────────────────────────────────
+if should_run_stage 1; then
 stage "Preflight & Host Dependencies"
 if ! command -v apt-get >/dev/null 2>&1; then
   warn "apt-get not found. This bootstrap requires Debian or Ubuntu."
@@ -338,14 +403,58 @@ if [[ -z "$(swapon --show 2>/dev/null || true)" ]]; then
     $SUDO sysctl -p /etc/sysctl.d/99-swappiness.conf >/dev/null || true
   fi
 fi
+mark_stage_done 1
+fi
 
 # ── Stage 2: Optional Agentic Skills, MCPs, & Cloudflare Automation ──────
+if should_run_stage 2; then
 stage "Optional Agentic Skills, MCPs & Cloudflare Automation"
 say "You can install Cloudflare agent skills + Cloudflare/GTM MCP servers for AI-assisted lookup,"
 say "and optionally supply a Cloudflare API token to automate unproxied -> proxied DNS records."
 
 local INSTALL_AGENT_TOOLS="false" CF_AUTO_DNS="false"
 if confirm "Install Cloudflare skills (npx skills add cloudflare/skills) and register Cloudflare + GTM MCPs?"; then
+  local detected_tool="" tool
+  for tool in agy claude gemini codex opencode; do
+    if command -v "$tool" >/dev/null 2>&1; then
+      detected_tool="$tool"
+      break
+    fi
+  done
+
+  if [[ -z "$detected_tool" ]]; then
+    warn "No agentic coding CLI (agy, claude, gemini, codex, opencode) found in PATH."
+    say "Choose how to proceed:"
+    step "1) Install Claude Code now (npm install -g @anthropic-ai/claude-code)"
+    step "2) Install Gemini CLI now (npm install -g @google/gemini-cli)"
+    step "3) Exit now so you can install Antigravity (agy) or another tool, then re-run ./bootstrap.sh to resume here"
+    step "4) Continue anyway (write ~/.gemini/config/mcp_config.json and .agents/skills/ only)"
+    local agent_choice=""
+    ask agent_choice "Select option [1-4] (default: 3):"
+    agent_choice="${agent_choice:-3}"
+    case "$agent_choice" in
+    1)
+      ensure_node24
+      $SUDO npm install -g @anthropic-ai/claude-code
+      detected_tool="claude"
+      ;;
+    2)
+      ensure_node24
+      $SUDO npm install -g @google/gemini-cli
+      detected_tool="gemini"
+      ;;
+    3)
+      say "Exiting cleanly. Install your agentic coding tool, then run './bootstrap.sh' to resume at Stage 2."
+      exit 0
+      ;;
+    *)
+      note "Continuing without an installed CLI."
+      ;;
+    esac
+  else
+    say "Detected agentic CLI: ${detected_tool}"
+  fi
+
   INSTALL_AGENT_TOOLS="true"
   ensure_node24
   (cd "$SCRIPT_DIR" && npx -y skills add cloudflare/skills) || {
@@ -365,7 +474,21 @@ if confirm "Install Cloudflare skills (npx skills add cloudflare/skills) and reg
     cfg.mcpServers["google-tag-manager"] = { type: "http", url: "https://gtm-mcp.stape.ai/mcp" };
     fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2) + "\n", "utf8");
   ' "${HOME}/.gemini/config/mcp_config.json"
-  say "Registered 'cloudflare-api' and 'google-tag-manager' in ~/.gemini/config/mcp_config.json."
+  if [[ "$detected_tool" == "claude" || -f "${SCRIPT_DIR}/.mcp.json" ]]; then
+    node -e '
+      const fs = require("fs");
+      const cfgPath = process.argv[1];
+      let cfg = {};
+      if (fs.existsSync(cfgPath)) {
+        try { cfg = JSON.parse(fs.readFileSync(cfgPath, "utf8")); } catch {}
+      }
+      cfg.mcpServers = cfg.mcpServers || {};
+      cfg.mcpServers["cloudflare-api"] = { type: "http", url: "https://mcp.cloudflare.com/mcp" };
+      cfg.mcpServers["google-tag-manager"] = { type: "http", url: "https://gtm-mcp.stape.ai/mcp" };
+      fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2) + "\n", "utf8");
+    ' "${SCRIPT_DIR}/.mcp.json"
+  fi
+  say "Registered 'cloudflare-api' and 'google-tag-manager' MCP servers."
   note "Note: Bash cannot invoke an AI agent MCP session directly; instructions/agent-automation.md will be generated so your AI agent can query CONTAINER_CONFIG, Web GTM IDs, Tag Serving Paths, and Cloudflare Access."
 fi
 write_env INSTALL_AGENT_TOOLS "$INSTALL_AGENT_TOOLS"
@@ -382,8 +505,11 @@ if confirm "Automate Cloudflare DNS A records (unproxied before Certbot -> proxi
   fi
 fi
 write_env CF_AUTO_DNS "$CF_AUTO_DNS"
+mark_stage_done 2
+fi
 
 # ── Stage 3: Define sGTM Servers (Loop) ───────────────────────────────────
+if should_run_stage 3; then
 stage "Configure sGTM Tagging Servers"
 say "Add each sGTM tagging server you want to host (at least one)."
 note "In GTM Server Container -> Admin -> Container Settings -> Manually provision tagging server, copy CONTAINER_CONFIG."
@@ -444,8 +570,11 @@ while true; do
   confirm "Add another sGTM server?" || break
 done
 write_env SGTM_COUNT "$idx"
+mark_stage_done 3
+fi
 
-# ── Stage 3: Optional Log Viewer UI (logs-viewer) ─────────────────────────
+# ── Stage 4: Optional Log Viewer UI (logs-viewer) ─────────────────────────
+if should_run_stage 4; then
 stage "Optional Log Viewer UI (logs-viewer)"
 say "logs-viewer captures inbound requests and decrypted outbound vendor API calls into SQLite."
 local ENABLE_LOGS_UI="false"
@@ -511,8 +640,11 @@ if confirm "Install the sGTM Logs Viewer UI and tap/MITM capture proxies?"; then
   (cd "${SCRIPT_DIR}/logs-viewer" && npm ci && npm run build && node src/server.ts --init-ca)
 fi
 write_env ENABLE_LOGS_UI "$ENABLE_LOGS_UI"
+mark_stage_done 4
+fi
 
 # ── Stage 5: Cloudflare DNS Setup (Before Certbot) ────────────────────────
+if should_run_stage 5; then
 stage "Cloudflare DNS Setup (Before Certbot)"
 if [[ "$CF_AUTO_DNS" == "true" && -n "${CF_API_TOKEN:-}" ]]; then
   say "Creating/updating DNS A records as DNS only (unproxied / grey cloud) for Certbot..."
@@ -546,8 +678,11 @@ else
   fi
   pause "Press Enter once all DNS A records are created and resolving..."
 fi
+mark_stage_done 5
+fi
 
-# ── Stage 5: Generate Compose, CLI, & Initial HTTP Nginx Configs ──────────
+# ── Stage 6: Generate Compose, CLI, & Initial HTTP Nginx Configs ──────────
+if should_run_stage 6; then
 stage "Generate Configs & Deploy Initial HTTP Nginx"
 say "Writing docker-compose.yml, sgtm CLI, sync-nginx, and HTTP-only Nginx vhosts..."
 
@@ -918,8 +1053,11 @@ if [[ "$ENABLE_LOGS_UI" == "true" ]]; then
 fi
 
 "${SCRIPT_DIR}/sync-nginx" --reload
+mark_stage_done 6
+fi
 
-# ── Stage 6: Run Certbot & Apply Final HTTPS Nginx Configs ────────────────
+# ── Stage 7: Run Certbot & Apply Final HTTPS Nginx Configs ────────────────
+if should_run_stage 7; then
 stage "Run Certbot & Upgrade Nginx to HTTPS"
 ask CERTBOT_EMAIL "Email address for Let's Encrypt / Certbot renewal notices:"
 write_env CERTBOT_EMAIL "$CERTBOT_EMAIL"
@@ -1008,8 +1146,11 @@ if [[ "$ENABLE_LOGS_UI" == "true" ]]; then
 fi
 
 "${SCRIPT_DIR}/sync-nginx" --reload
+mark_stage_done 7
+fi
 
-# ── Stage 7: Systemd, UFW Firewall, & Start Containers ────────────────────
+# ── Stage 8: Systemd, UFW Firewall, & Start Containers ────────────────────
+if should_run_stage 8; then
 stage "Systemd Services, UFW Firewall, & Start Containers"
 if [[ "$ENABLE_LOGS_UI" == "true" ]]; then
   local node_bin
@@ -1059,8 +1200,11 @@ fi
 
 "${SCRIPT_DIR}/sgtm" start
 "${SCRIPT_DIR}/sgtm" test || true
+mark_stage_done 8
+fi
 
 # ── Stage 9: Cloudflare Cutover & Save instructions/ Guides ───────────────
+if should_run_stage 9; then
 stage "Cloudflare Cutover & Save Guides"
 if [[ "$CF_AUTO_DNS" == "true" && -n "${CF_API_TOKEN:-}" ]]; then
   say "Switching proxied Cloudflare records to Proxied (orange cloud) and Full (strict)..."
@@ -1181,6 +1325,8 @@ cat "${inst_dir}/gtm-website-snippets.md"
 say "Saved all guides to ${inst_dir}/"
 open_url "https://dash.cloudflare.com/"
 pause "Press Enter to finish and see the summary..."
+mark_stage_done 9
+fi
 
 finish
 }

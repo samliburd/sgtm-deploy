@@ -1,4 +1,5 @@
 .env
+.mcp.json
 docker-compose.yml
 sgtm
 sync-nginx

@@ -20,7 +20,7 @@ cd ~/sgtm-deploy
 ./bootstrap.sh
 ```
 
-> Re-running `./bootstrap.sh` is idempotent — previously saved values in `.env` are offered as defaults (`[Enter keeps current]`).
+> Re-running `./bootstrap.sh` detects your last completed stage (`COMPLETED_STAGE` in `.env`) and offers to **resume right where you left off** (keeping saved values), or pass `./bootstrap.sh --fresh` (or `--restart`) to start over from Stage 1.
 
 ---
 
