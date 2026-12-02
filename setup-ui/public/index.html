@@ -1,0 +1,236 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>sGTM Deploy Setup</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="brand">
+        <h1>sGTM Deploy Setup</h1>
+        <span class="subtitle mono" id="configPathLabel">Loading...</span>
+      </div>
+      <div class="topbar-actions">
+        <span class="pill" id="gtmStatusPill">GTM: Not connected</span>
+        <button type="button" class="btn" id="saveConfigBtn">Save JSON</button>
+        <button type="button" class="btn primary" id="applyConfigBtn">Save &amp; Apply</button>
+      </div>
+    </header>
+
+    <div class="status-banner hidden" id="statusBanner" role="status" aria-live="polite"></div>
+
+    <main class="workspace">
+      <div class="column">
+        <!-- ── GCP OAuth & GTM API Picker ──────────────────────────────── -->
+        <section class="card">
+          <div class="card-header">
+            <h2>Google Tag Manager API (GCP OAuth)</h2>
+            <div class="inline-actions" style="margin-top: 0">
+              <button type="button" class="btn sm" id="toggleOAuthSetupBtn">OAuth Credentials</button>
+              <a class="btn sm primary hidden" id="gtmConnectBtn" href="/api/gtm/auth/start">Connect Google</a>
+              <button type="button" class="btn sm danger hidden" id="gtmDisconnectBtn">Disconnect</button>
+            </div>
+          </div>
+
+          <p class="help-text">
+            Connect a GCP OAuth 2.0 Web Client (<code class="mono">tagmanager.readonly</code> +
+            <code class="mono">tagmanager.edit.containers</code>) to pick accounts/containers, create server containers, or update tagging server URLs.
+          </p>
+
+          <div id="oauthSetupPanel" class="hidden">
+            <p class="help-text">
+              In Google Cloud Console: enable <strong>Tag Manager API</strong>, create an <strong>OAuth 2.0 Client ID (Web application)</strong>,
+              and add <code class="mono" id="redirectUriLabel">http://127.0.0.1:8095/auth/callback</code> as an authorized redirect URI.
+            </p>
+            <div class="form-grid">
+              <div class="field">
+                <label for="gcpClientId">GCP OAuth Client ID</label>
+                <input id="gcpClientId" type="text" placeholder="123456-xxxx.apps.googleusercontent.com" />
+              </div>
+              <div class="field">
+                <label for="gcpClientSecret">GCP OAuth Client Secret</label>
+                <input id="gcpClientSecret" type="password" placeholder="GOCSPX-..." />
+              </div>
+            </div>
+            <div class="inline-actions">
+              <button type="button" class="btn sm primary" id="saveOAuthCredsBtn">Save OAuth Credentials</button>
+            </div>
+            <hr class="divider" />
+          </div>
+
+          <div id="gtmPickerPanel" class="hidden">
+            <div class="form-grid">
+              <div class="field">
+                <label for="gtmAccountSelect">GTM Account</label>
+                <select id="gtmAccountSelect"></select>
+              </div>
+              <div class="field">
+                <label for="gtmServerSelect">Server Container (sGTM)</label>
+                <select id="gtmServerSelect"></select>
+              </div>
+              <div class="field">
+                <label for="gtmWebSelect">Web Container (optional)</label>
+                <select id="gtmWebSelect"></select>
+              </div>
+              <div class="field">
+                <label for="gtmWorkspaceSelect">Workspace</label>
+                <select id="gtmWorkspaceSelect"></select>
+              </div>
+            </div>
+
+            <div class="inline-actions">
+              <button type="button" class="btn sm" id="refreshGtmBtn">Refresh GTM</button>
+              <button type="button" class="btn sm primary" id="pullFromGtmBtn">Pull into Target Server</button>
+              <select id="targetServerIndexSelect" aria-label="Target server to populate" style="width: auto; background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 4px 8px; font-size: 12px;"></select>
+              <button type="button" class="btn sm" id="toggleCreateContainerBtn">+ New GTM Container</button>
+            </div>
+
+            <div id="createContainerPanel" class="server-card hidden">
+              <div class="server-card-head">
+                <strong>Create or Update GTM Container</strong>
+              </div>
+              <div class="form-grid">
+                <div class="field">
+                  <label for="newContainerName">Container Name</label>
+                  <input id="newContainerName" type="text" placeholder="My Site Server GTM" />
+                </div>
+                <div class="field">
+                  <label for="newContainerContext">Usage Context</label>
+                  <select id="newContainerContext">
+                    <option value="server">server (sGTM)</option>
+                    <option value="web">web (Web GTM)</option>
+                  </select>
+                </div>
+                <div class="field full">
+                  <label for="newContainerTaggingUrl">Tagging Server URL (for server container)</label>
+                  <input id="newContainerTaggingUrl" type="url" placeholder="https://go.example.com" />
+                </div>
+              </div>
+              <div class="inline-actions">
+                <button type="button" class="btn sm primary" id="createContainerBtn">Create Container</button>
+                <button type="button" class="btn sm" id="updateSelectedContainerBtn">Update Selected Server URL</button>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ── Servers List ────────────────────────────────────────────── -->
+        <section class="card">
+          <div class="card-header">
+            <h2>sGTM Servers &amp; Nginx Routes</h2>
+            <button type="button" class="btn sm primary" id="addServerBtn">+ Add Server</button>
+          </div>
+          <p class="help-text">
+            Each server gets deterministic localhost/Docker ports (<code class="mono">8080+2i</code>, preview <code class="mono">8081+2i</code>, tap <code class="mono">8100+i</code>, MITM <code class="mono">8200+i</code>) and Host Nginx vhosts.
+          </p>
+          <div id="serversList"></div>
+        </section>
+
+        <!-- ── Global & Logs Viewer Settings ───────────────────────────── -->
+        <section class="card">
+          <div class="card-header">
+            <h2>Host, Cloudflare &amp; Logs Viewer Settings</h2>
+          </div>
+          <div class="form-grid">
+            <div class="field">
+              <label for="certbotEmail">Certbot Email (required for TLS)</label>
+              <input id="certbotEmail" type="email" placeholder="you@example.com" />
+            </div>
+            <div class="field">
+              <label for="vpsIp">VPS IP (optional, auto-detected if blank)</label>
+              <input id="vpsIp" type="text" placeholder="203.0.113.10" />
+            </div>
+            <div class="field">
+              <label for="appUser">App User (optional)</label>
+              <input id="appUser" type="text" placeholder="ubuntu" />
+            </div>
+            <div class="field">
+              <label for="basePort">Base Port</label>
+              <input id="basePort" type="number" min="1024" max="65000" value="8080" />
+            </div>
+            <div class="field full">
+              <label for="cloudflareApiToken">Cloudflare API Token (optional, for automated DNS + Strict SSL)</label>
+              <input id="cloudflareApiToken" type="password" placeholder="Optional CF API token" />
+            </div>
+            <div class="field">
+              <label class="checkbox-row">
+                <input id="localOnly" type="checkbox" />
+                Local-only mode (skip /opt/sgtm &amp; ~/.local/bin)
+              </label>
+            </div>
+            <div class="field">
+              <label class="checkbox-row">
+                <input id="createSwap" type="checkbox" checked />
+                Create 2 GB swapfile if missing
+              </label>
+            </div>
+          </div>
+
+          <hr class="divider" />
+
+          <div class="form-grid">
+            <div class="field full">
+              <label class="checkbox-row">
+                <input id="logsEnabled" type="checkbox" checked />
+                Enable Logs Viewer UI &amp; Traffic Taps
+              </label>
+            </div>
+            <div class="field">
+              <label for="logsDomain">Logs Viewer Domain</label>
+              <input id="logsDomain" type="text" placeholder="logs.example.com" />
+            </div>
+            <div class="field">
+              <label for="logsPort">Logs Viewer Port</label>
+              <input id="logsPort" type="number" min="1024" max="65535" value="8090" />
+            </div>
+            <div class="field">
+              <label for="logsAuthMode">Logs Auth Mode</label>
+              <select id="logsAuthMode">
+                <option value="cloudflare-access">Cloudflare Access (Origin Pulls)</option>
+                <option value="basic-auth">Nginx Basic Auth</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="logsRetentionHours">Retention Hours (0 = infinite)</label>
+              <input id="logsRetentionHours" type="number" min="0" value="0" />
+            </div>
+            <div class="field" id="basicUserField">
+              <label for="basicUsername">Basic Auth Username</label>
+              <input id="basicUsername" type="text" value="admin" />
+            </div>
+            <div class="field" id="basicPassField">
+              <label for="basicPassword">Basic Auth Password</label>
+              <input id="basicPassword" type="password" placeholder="Leave blank to keep existing" />
+            </div>
+          </div>
+        </section>
+      </div>
+
+      <!-- ── Right Column: Nginx Preview & Apply Console ───────────────── -->
+      <aside class="column">
+        <section class="card">
+          <div class="tabs">
+            <button type="button" class="tab-btn active" data-tab="nginx">Nginx &amp; Ports Preview</button>
+            <button type="button" class="tab-btn" data-tab="console">Apply Output</button>
+          </div>
+
+          <div id="tabNginx">
+            <div id="portSummary" class="help-text mono"></div>
+            <div id="nginxPreviewList"></div>
+          </div>
+
+          <div id="tabConsole" class="hidden">
+            <div class="inline-actions" style="margin-top: 0; margin-bottom: 10px">
+              <span class="pill" id="applyStatusPill">Idle</span>
+            </div>
+            <div class="console-log" id="applyConsole">Ready. Click "Save &amp; Apply" to run ./bootstrap.sh --apply --config sgtm-deploy.json.</div>
+          </div>
+        </section>
+      </aside>
+    </main>
+
+    <script type="module" src="/dist/client/app.js"></script>
+  </body>
+</html>

@@ -13,3 +13,10 @@ logs-viewer/servers.json
 logs-viewer/data/
 logs-viewer/certs/
 logs-viewer/node_modules/
+setup-ui/node_modules/
+setup-ui/public/dist/
+setup-ui/public/styles.css
+setup-ui/.gcp-oauth.json
+setup-ui/.gtm-tokens.json
+skills-lock.json
+sgtm-setup-*.tar.gz

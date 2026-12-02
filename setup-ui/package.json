@@ -1,0 +1,19 @@
+{
+  "name": "sgtm-setup-ui",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.client.json --noEmit",
+    "build:ts": "tsc -p tsconfig.client.json && tsc -p tsconfig.json --noEmit",
+    "build:css": "sass src/styles/main.scss public/styles.css --no-source-map",
+    "build": "npm run build:ts && npm run build:css",
+    "start": "npm run build && node src/server.ts",
+    "test": "node --test test/*.test.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "sass": "^1.108.2",
+    "typescript": "^7.0.2"
+  }
+}
